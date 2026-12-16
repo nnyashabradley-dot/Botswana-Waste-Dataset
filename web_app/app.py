@@ -303,6 +303,69 @@ def save_pending_scenes_batch(
     return saved_rows
 
 
+def mirror_pending_scenes_to_staging(
+    saved_rows: list[dict[str, Any]],
+    pending_dir: Path = PENDING_DIR,
+    hf_token: str = "",
+    hf_staging_repo: str = "",
+    hf_public_repo: str = DEFAULT_HF_DATASET_REPO,
+    api: HfApi | None = None,
+) -> tuple[bool, str]:
+    """Optionally mirror newly uploaded pending raw_scenes to a PRIVATE HF_STAGING_REPO.
+
+    Protects ephemeral cloud deployments (e.g., Streamlit Community Cloud) from losing
+    pending uploads on restart while strictly blocking any upload to the public dataset repo.
+    """
+    staging_repo = hf_staging_repo.strip()
+    if not is_configured_secret(staging_repo):
+        return False, "Local-only pending staging (HF_STAGING_REPO not set)."
+
+    blocked_public_repos = {
+        DEFAULT_HF_DATASET_REPO.lower(),
+        hf_public_repo.strip().lower(),
+    }
+    if staging_repo.lower() in blocked_public_repos:
+        raise ValueError(
+            "Refusing to mirror unreviewed pending uploads to the public dataset repo. "
+            "Set HF_STAGING_REPO to a separate PRIVATE Hugging Face dataset repository."
+        )
+
+    if api is None and not is_configured_secret(hf_token):
+        return False, "Local-only pending staging (HF_TOKEN not set for HF_STAGING_REPO)."
+
+    try:
+        hf_api = api or HfApi(token=hf_token)
+        raw_scenes_dir = pending_dir / "raw_scenes"
+        pending_csv = pending_dir / "metadata.csv"
+
+        for row in saved_rows:
+            safe_name = safe_image_name(str(row["file_name"]))
+            img_path = raw_scenes_dir / safe_name
+            if img_path.exists():
+                hf_api.upload_file(
+                    path_or_fileobj=str(img_path),
+                    path_in_repo=f"pending_review/raw_scenes/{safe_name}",
+                    repo_id=staging_repo,
+                    repo_type="dataset",
+                    commit_message=f"Stage pending raw scene {safe_name}",
+                )
+
+        if pending_csv.exists():
+            hf_api.upload_file(
+                path_or_fileobj=str(pending_csv),
+                path_in_repo="pending_review/metadata.csv",
+                repo_id=staging_repo,
+                repo_type="dataset",
+                commit_message=f"Update pending_review/metadata.csv (+{len(saved_rows)} scene(s))",
+            )
+        return True, f"Mirrored {len(saved_rows)} pending photo(s) to private staging repo `{staging_repo}`."
+    except Exception as exc:
+        return (
+            False,
+            f"Saved locally to pending_review/, but cloud staging mirror failed: {type(exc).__name__}: {exc}",
+        )
+
+
 def approve_pending_item(
     image_id: str,
     updated_material_class: str,
@@ -641,10 +704,27 @@ def render_contribute_tab() -> None:
             st.error(f"Could not process photo(s): {type(exc).__name__}: {exc}")
             return
 
+        hf_token = get_config_value("HF_TOKEN")
+        hf_staging_repo = get_config_value("HF_STAGING_REPO")
+        hf_public_repo = get_config_value("HF_DATASET_REPO", DEFAULT_HF_DATASET_REPO)
+        mirror_note = ""
+        if is_configured_secret(hf_staging_repo):
+            try:
+                mirrored, mirror_msg = mirror_pending_scenes_to_staging(
+                    saved_rows=saved_rows,
+                    hf_token=hf_token,
+                    hf_staging_repo=hf_staging_repo,
+                    hf_public_repo=hf_public_repo,
+                )
+                mirror_note = f" ({mirror_msg})" if mirrored else f" — {mirror_msg}"
+            except ValueError as exc:
+                mirror_note = f" — Warning: {exc}"
+
         st.session_state["contrib_nonce"] = nonce + 1
         st.session_state["contrib_success"] = (
             f"Thank you! Saved **{len(saved_rows)}** scrubbed photo(s) (EXIF stripped, <= 1280px, "
             "`Unlabeled`) to local `pending_review/raw_scenes/` for AI cropping and admin review."
+            f"{mirror_note}"
         )
         st.rerun()
 

@@ -16,7 +16,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "web_app"))
 
 import app as web_app  # noqa: E402
-from pipeline import auto_crop_label, upload_raw_images  # noqa: E402
+from pipeline import auto_crop_label, build_hf_dataset_card, upload_raw_images  # noqa: E402
 
 
 def _make_jpeg_with_exif(size: tuple[int, int] = (2000, 1200)) -> bytes:
@@ -385,4 +385,74 @@ def test_upload_raw_images_folder_and_admin_raw_button(tmp_path: Path) -> None:
         f"raw_images/{row2['file_name']}",
         "raw_images/metadata.csv",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 5. Milestone 3: Cloud HF_STAGING_REPO & HF Dataset Card tests
+# ---------------------------------------------------------------------------
+def test_cloud_staging_mirror_and_public_repo_guard(tmp_path: Path) -> None:
+    pending_dir = tmp_path / "pending_review"
+    rows = web_app.save_pending_scenes_batch(
+        [_make_jpeg_with_exif((640, 480))],
+        location="Gaborone",
+        cc_by_4_consent=True,
+        pending_dir=pending_dir,
+    )
+
+    # Local-only fallback when HF_STAGING_REPO is unset
+    mirrored, msg = web_app.mirror_pending_scenes_to_staging(
+        saved_rows=rows,
+        pending_dir=pending_dir,
+        hf_token="",
+        hf_staging_repo="",
+    )
+    assert mirrored is False
+    assert "Local-only" in msg
+
+    # Strictly refuses to mirror unreviewed uploads to the public dataset repo
+    with pytest.raises(ValueError, match="public dataset repo"):
+        web_app.mirror_pending_scenes_to_staging(
+            saved_rows=rows,
+            pending_dir=pending_dir,
+            hf_token="dummy_token",
+            hf_staging_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+            hf_public_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+        )
+
+    # Mirrors cleanly to a separate private staging repo
+    calls: list[dict] = []
+
+    class FakeStagingApi:
+        def upload_file(self, **kwargs):
+            calls.append(kwargs)
+
+    ok, ok_msg = web_app.mirror_pending_scenes_to_staging(
+        saved_rows=rows,
+        pending_dir=pending_dir,
+        hf_token="dummy_token",
+        hf_staging_repo="Nyasha7ngorima/botswana-waste-private-staging",
+        hf_public_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+        api=FakeStagingApi(),  # type: ignore[arg-type]
+    )
+    assert ok is True
+    assert "private staging repo" in ok_msg
+    assert [c["path_in_repo"] for c in calls] == [
+        f"pending_review/raw_scenes/{rows[0]['file_name']}",
+        "pending_review/metadata.csv",
+    ]
+
+
+def test_build_hf_dataset_card_generates_valid_card(tmp_path: Path) -> None:
+    out_card = tmp_path / "HF_DATASET_CARD.md"
+    written = build_hf_dataset_card.write_dataset_card(output_path=out_card)
+    assert written == out_card and out_card.exists()
+
+    text = out_card.read_text(encoding="utf-8")
+    assert text.startswith("---\nlicense: cc-by-4.0\n")
+    assert "Nyasha7ngorima/Botswana-Waste-Dataset" in text
+    assert "`bin_in_situ`" in text and "`community_upload`" in text
+    assert "`mass_min_g`" in text and "`mass_max_g`" in text
+    assert "`pet_bottle_500ml`" in text
+    assert "EXIF" in text
+
 
