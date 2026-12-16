@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://botswana-waste-dataset.org/schemas/metadata_schema.v1.json",
   "title": "Botswana Waste Dataset Record Metadata (V1)",
-  "description": "Metadata schema for each image record in the Botswana Waste Dataset (CC BY 4.0). Enforces strict separation between bin_in_situ and community_upload records, V1 practical local waste classes, range-based mass estimates, and privacy/consent flags.",
+  "description": "Metadata schema for each image record in the Botswana Waste Dataset (CC BY 4.0). Enforces strict separation between bin_in_situ and community_upload records, V1 practical local waste classes (allowing 'Unlabeled' only while in pending_review), optional AI detection metadata, range-based mass estimates, and privacy/consent flags.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -26,7 +26,7 @@
     "file_name": {
       "type": "string",
       "minLength": 1,
-      "description": "Relative filename of the scrubbed, resized (<=1280px) image stored in the Hugging Face dataset repository."
+      "description": "Relative filename of the scrubbed, resized (<=1280px) image stored in staging or the Hugging Face dataset repository."
     },
     "source": {
       "type": "string",
@@ -45,9 +45,10 @@
         "Paper_Cardboard",
         "Glass",
         "Organic",
-        "Other"
+        "Other",
+        "Unlabeled"
       ],
-      "description": "Primary V1 local waste material class."
+      "description": "Primary V1 local waste material class. 'Unlabeled' is permitted only while review_status is 'pending_review' and must be resolved to a V1 class before approval."
     },
     "animal_visit": {
       "type": "boolean",
@@ -119,6 +120,44 @@
       "maximum": 1280,
       "description": "Longest edge of the saved image in pixels (capped at 1280px)."
     },
+    "parent_image_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "Optional image_id of the raw multi-item scene this cropped item was extracted from."
+    },
+    "item_name": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 120,
+      "description": "Optional specific item name suggested by AI or reviewer (e.g., 'chips_packet', 'plastic_water_bottle')."
+    },
+    "bbox": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "number",
+        "minimum": 0
+      },
+      "description": "Optional bounding box [x1, y1, x2, y2] in pixel coordinates within the parent scene image."
+    },
+    "ai_confidence": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Optional AI detector confidence score between 0.0 and 1.0."
+    },
     "notes": {
       "type": [
         "string",
@@ -150,6 +189,55 @@
               "lookup_table",
               "manual_scale",
               "none"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "material_class": {
+            "const": "Unlabeled"
+          }
+        },
+        "required": [
+          "material_class"
+        ]
+      },
+      "then": {
+        "required": [
+          "review_status"
+        ],
+        "properties": {
+          "review_status": {
+            "const": "pending_review"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "review_status": {
+            "const": "approved"
+          }
+        },
+        "required": [
+          "review_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "material_class": {
+            "enum": [
+              "PET",
+              "HDPE",
+              "Metal",
+              "Paper_Cardboard",
+              "Glass",
+              "Organic",
+              "Other"
             ]
           }
         }

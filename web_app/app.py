@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env")
 
 PENDING_DIR = REPO_ROOT / "pending_review"
+PENDING_RAW_SCENES_DIR = PENDING_DIR / "raw_scenes"
 PENDING_IMAGES_DIR = PENDING_DIR / "images"
 PENDING_METADATA_CSV = PENDING_DIR / "metadata.csv"
 
@@ -34,6 +35,7 @@ APPROVED_METADATA_CSV = APPROVED_DIR / "metadata.csv"
 DEFAULT_HF_DATASET_REPO = "Nyasha7ngorima/Botswana-Waste-Dataset"
 MAX_IMAGE_DIM = 1280
 
+UNLABELED_CLASS = "Unlabeled"
 V1_CLASSES = [
     "PET",
     "HDPE",
@@ -43,6 +45,7 @@ V1_CLASSES = [
     "Organic",
     "Other",
 ]
+PENDING_CLASS_OPTIONS = [UNLABELED_CLASS, *V1_CLASSES]
 
 ALLOWED_SOURCES = ["bin_in_situ", "community_upload"]
 
@@ -62,6 +65,10 @@ METADATA_COLUMNS = [
     "review_status",
     "exif_stripped",
     "max_dimension_px",
+    "parent_image_id",
+    "item_name",
+    "bbox",
+    "ai_confidence",
     "notes",
 ]
 
@@ -109,10 +116,8 @@ def scrub_and_resize_image(
         (clean_jpeg_bytes, actual_longest_edge_px)
     """
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        # Apply EXIF orientation before dropping all EXIF metadata
         oriented = ImageOps.exif_transpose(img)
 
-        # Composite transparent images cleanly over white before converting to RGB
         if oriented.mode in ("RGBA", "LA") or (
             oriented.mode == "P" and "transparency" in oriented.info
         ):
@@ -135,11 +140,44 @@ def scrub_and_resize_image(
 
 
 # ---------------------------------------------------------------------------
-# CSV & local storage helpers
+# CSV & local staging helpers
 # ---------------------------------------------------------------------------
 def safe_image_name(file_name: str) -> str:
     """Restrict image filenames to a single path segment."""
     return Path(file_name).name
+
+
+def is_ai_crop_row(row: dict[str, Any] | pd.Series) -> bool:
+    """Return True if a metadata row represents an AI-cropped item."""
+    return bool(str(row.get("parent_image_id", "")).strip())
+
+
+def resolve_pending_image_path(
+    row: dict[str, Any] | pd.Series,
+    pending_dir: Path = PENDING_DIR,
+) -> Path | None:
+    """Locate an image inside pending_review/ (either raw_scenes/ or images/)."""
+    safe_name = safe_image_name(str(row.get("file_name", "")))
+    if not safe_name:
+        return None
+
+    candidates = (
+        [
+            pending_dir / "images" / safe_name,
+            pending_dir / "raw_scenes" / safe_name,
+            pending_dir / safe_name,
+        ]
+        if is_ai_crop_row(row)
+        else [
+            pending_dir / "raw_scenes" / safe_name,
+            pending_dir / "images" / safe_name,
+            pending_dir / safe_name,
+        ]
+    )
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
 
 
 def load_metadata_df(csv_path: Path) -> pd.DataFrame:
@@ -165,41 +203,41 @@ def save_metadata_df(df: pd.DataFrame, csv_path: Path) -> None:
 def append_metadata_row(row: dict[str, Any], csv_path: Path) -> pd.DataFrame:
     """Append a single metadata record to csv_path and return the updated DataFrame."""
     df = load_metadata_df(csv_path)
-    normalized = {col: ("" if row.get(col) is None else str(row.get(col))) for col in METADATA_COLUMNS}
+    normalized = {
+        col: ("" if row.get(col) is None else str(row.get(col)))
+        for col in METADATA_COLUMNS
+    }
     updated = pd.concat([df, pd.DataFrame([normalized])], ignore_index=True)
     save_metadata_df(updated, csv_path)
     return updated
 
 
-def save_pending_submission(
+def save_pending_scene(
     raw_bytes: bytes,
-    material_class: str,
     location: str,
-    notes: str,
-    animal_visit: bool,
     cc_by_4_consent: bool,
     pending_dir: Path = PENDING_DIR,
 ) -> dict[str, Any]:
-    """Scrub, resize, and quarantine a community upload strictly under pending_review/."""
+    """Scrub, resize, and quarantine a community scene strictly under pending_review/raw_scenes/."""
     if not cc_by_4_consent:
         raise ValueError("Explicit CC BY 4.0 consent is required.")
 
     clean_bytes, longest_edge = scrub_and_resize_image(raw_bytes, max_dim=MAX_IMAGE_DIM)
 
     now_utc = datetime.now(timezone.utc)
-    image_id = f"cu_{now_utc.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    image_id = f"scene_{now_utc.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     file_name = f"{image_id}.jpg"
 
-    images_dir = pending_dir / "images"
-    images_dir.mkdir(parents=True, exist_ok=True)
-    (images_dir / file_name).write_bytes(clean_bytes)
+    raw_scenes_dir = pending_dir / "raw_scenes"
+    raw_scenes_dir.mkdir(parents=True, exist_ok=True)
+    (raw_scenes_dir / file_name).write_bytes(clean_bytes)
 
     row: dict[str, Any] = {
         "image_id": image_id,
         "file_name": file_name,
         "source": "community_upload",
-        "material_class": material_class,
-        "animal_visit": bool(animal_visit),
+        "material_class": UNLABELED_CLASS,
+        "animal_visit": False,
         "mass_min_g": "",
         "mass_max_g": "",
         "mass_estimation_method": "none",
@@ -209,23 +247,60 @@ def save_pending_submission(
         "review_status": "pending_review",
         "exif_stripped": True,
         "max_dimension_px": longest_edge,
-        "notes": notes.strip(),
+        "parent_image_id": "",
+        "item_name": "",
+        "bbox": "",
+        "ai_confidence": "",
+        "notes": "",
     }
 
     append_metadata_row(row, pending_dir / "metadata.csv")
     return row
 
 
+def save_pending_scenes_batch(
+    files_bytes: list[bytes],
+    location: str,
+    cc_by_4_consent: bool,
+    pending_dir: Path = PENDING_DIR,
+) -> list[dict[str, Any]]:
+    """Scrub and quarantine one or more uploaded scenes into pending_review/raw_scenes/."""
+    if not files_bytes:
+        raise ValueError("At least one image is required.")
+    if not cc_by_4_consent:
+        raise ValueError("Explicit CC BY 4.0 consent is required.")
+
+    saved_rows: list[dict[str, Any]] = []
+    for raw_bytes in files_bytes:
+        saved_rows.append(
+            save_pending_scene(
+                raw_bytes=raw_bytes,
+                location=location,
+                cc_by_4_consent=cc_by_4_consent,
+                pending_dir=pending_dir,
+            )
+        )
+    return saved_rows
+
+
 def approve_pending_item(
     image_id: str,
     updated_material_class: str,
-    updated_animal_visit: bool,
+    updated_animal_visit: bool = False,
+    updated_item_name: str | None = None,
     pending_dir: Path = PENDING_DIR,
     approved_dir: Path = APPROVED_DIR,
     hf_token: str = "",
     hf_repo: str = "",
 ) -> tuple[bool, str]:
-    """Move a reviewed item from pending_review/ to approved/ and optionally sync to HF."""
+    """Move a reviewed scene or AI crop from pending_review/ to approved/ and optionally sync to HF."""
+    if updated_material_class == UNLABELED_CLASS or updated_material_class not in V1_CLASSES:
+        return (
+            False,
+            "Cannot approve an item while material_class is 'Unlabeled'. "
+            "Please select a V1 waste material class first.",
+        )
+
     pending_csv = pending_dir / "metadata.csv"
     approved_csv = approved_dir / "metadata.csv"
 
@@ -238,18 +313,20 @@ def approve_pending_item(
     row = pending_df.loc[idx].to_dict()
     safe_name = safe_image_name(row["file_name"])
 
-    src_img = pending_dir / "images" / safe_name
+    src_img = resolve_pending_image_path(row, pending_dir=pending_dir)
+    if src_img is None or not src_img.exists():
+        return False, f"Pending image file '{safe_name}' is missing on disk."
+
     dst_images_dir = approved_dir / "images"
     dst_images_dir.mkdir(parents=True, exist_ok=True)
     dst_img = dst_images_dir / safe_name
-
-    if not src_img.exists():
-        return False, f"Pending image file '{safe_name}' is missing on disk."
 
     shutil.move(str(src_img), str(dst_img))
 
     row["material_class"] = updated_material_class
     row["animal_visit"] = str(bool(updated_animal_visit))
+    if updated_item_name is not None:
+        row["item_name"] = updated_item_name.strip()
     row["review_status"] = "approved"
 
     append_metadata_row(row, approved_csv)
@@ -280,12 +357,14 @@ def approve_pending_item(
         except Exception as exc:
             return (
                 True,
-                f"Approved '{safe_name}' locally in approved/, but Hugging Face upload failed: {type(exc).__name__}: {exc}",
+                f"Approved '{safe_name}' locally in approved/, but Hugging Face upload failed: "
+                f"{type(exc).__name__}: {exc}",
             )
 
     return (
         True,
-        f"Approved '{safe_name}' and saved locally to approved/. (Local mode: set HF_TOKEN and HF_DATASET_REPO in .env to enable Hugging Face sync.)",
+        f"Approved '{safe_name}' and saved locally to approved/. "
+        "(Local mode: set HF_TOKEN and HF_DATASET_REPO in .env to enable Hugging Face sync.)",
     )
 
 
@@ -293,7 +372,7 @@ def reject_pending_item(
     image_id: str,
     pending_dir: Path = PENDING_DIR,
 ) -> tuple[bool, str]:
-    """Delete a pending image and remove its row from pending_review/metadata.csv."""
+    """Delete a pending scene or AI crop and remove its row from pending_review/metadata.csv."""
     pending_csv = pending_dir / "metadata.csv"
     pending_df = load_metadata_df(pending_csv)
     matches = pending_df.index[pending_df["image_id"] == image_id].tolist()
@@ -301,9 +380,10 @@ def reject_pending_item(
         return False, f"Pending item '{image_id}' was not found."
 
     idx = matches[0]
-    safe_name = safe_image_name(pending_df.loc[idx, "file_name"])
-    img_path = pending_dir / "images" / safe_name
-    if img_path.exists():
+    row = pending_df.loc[idx].to_dict()
+    safe_name = safe_image_name(row["file_name"])
+    img_path = resolve_pending_image_path(row, pending_dir=pending_dir)
+    if img_path is not None and img_path.exists():
         img_path.unlink()
 
     remaining_df = pending_df.drop(index=idx).reset_index(drop=True)
@@ -311,16 +391,28 @@ def reject_pending_item(
     return True, f"Rejected and removed '{safe_name}' from pending_review/."
 
 
+def format_confidence(raw_conf: str) -> str:
+    """Format an ai_confidence string as a clean percentage."""
+    text = str(raw_conf).strip()
+    if not text:
+        return "—"
+    try:
+        val = float(text)
+        return f"{val * 100:.1f}%"
+    except ValueError:
+        return text
+
+
 # ---------------------------------------------------------------------------
 # UI Tabs
 # ---------------------------------------------------------------------------
 def render_contribute_tab() -> None:
-    """Render Tab 1: Mobile-friendly community image upload form."""
-    st.subheader("Contribute a Waste Photo")
+    """Render Tab 1: Effortless multi-photo community upload form."""
+    st.subheader("Contribute Waste Photos")
     st.caption(
-        "Help build Botswana's first open-source waste image dataset (CC BY 4.0). "
-        "All uploads have EXIF/GPS metadata stripped, are resized to <= 1280px, and "
-        "enter a local admin review queue before publication."
+        "Snap or drop photos of bins or littered waste — no sorting or labeling required. "
+        "All uploads have EXIF/GPS metadata stripped, are resized to <= 1280px, and enter "
+        "the local `pending_review/raw_scenes/` queue for AI cropping and admin review."
     )
 
     if "contrib_nonce" not in st.session_state:
@@ -334,82 +426,74 @@ def render_contribute_tab() -> None:
         "Take a photo with your camera",
         key=f"camera_input_{nonce}",
     )
-    uploaded_file = st.file_uploader(
-        "Or upload a photo from your device",
+    uploaded_files = st.file_uploader(
+        "Or upload one or more photos from your device",
         type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True,
         key=f"file_uploader_{nonce}",
     )
 
-    selected_file = camera_file if camera_file is not None else uploaded_file
-    if camera_file is not None and uploaded_file is not None:
-        st.info("Both camera and file inputs are set — using the camera photo.")
-    if selected_file is not None:
-        st.image(selected_file, caption="Selected photo preview", width="stretch")
+    selected_files = []
+    if camera_file is not None:
+        selected_files.append(camera_file)
+    if uploaded_files:
+        selected_files.extend(uploaded_files)
+
+    if selected_files:
+        st.caption(f"Ready to upload: **{len(selected_files)}** photo(s)")
+        preview_cols = st.columns(min(len(selected_files), 3))
+        for i, fobj in enumerate(selected_files[:6]):
+            with preview_cols[i % len(preview_cols)]:
+                st.image(fobj, width="stretch")
+        if len(selected_files) > 6:
+            st.caption(f"...and {len(selected_files) - 6} more photo(s).")
 
     with st.form(key=f"contribute_form_{nonce}"):
-        material_class = st.selectbox(
-            "Waste Material Class (V1)",
-            options=V1_CLASSES,
-            index=0,
-        )
         location = st.text_input(
             "City / Area",
             value="Gaborone",
             max_chars=120,
             help="Coarse area only (e.g., Gaborone - Main Mall). Never enter personal addresses.",
         )
-        notes = st.text_input(
-            "Brand / Notes (optional)",
-            value="",
-            max_chars=500,
-            placeholder="e.g., 500ml water bottle, crushed can, local packaging brand",
-        )
-        animal_visit = st.checkbox(
-            "Animal present in photo (Animal_Visit flag)",
-            value=False,
-        )
         cc_by_4_consent = st.checkbox(
-            "I confirm I own this photo and consent to release it publicly under the CC BY 4.0 license.",
+            "I confirm I own these photos and consent to release them publicly under the CC BY 4.0 license.",
             value=False,
         )
 
         submitted = st.form_submit_button(
-            "Submit to Review Queue",
+            "Submit Photo(s) to Review Queue",
             type="primary",
             width="stretch",
         )
 
     if submitted:
-        if selected_file is None:
-            st.error("Please take a photo or upload a JPG/PNG image before submitting.")
+        if not selected_files:
+            st.error("Please take a photo or upload at least one JPG/PNG image before submitting.")
             return
         if not cc_by_4_consent:
             st.error("Submission blocked: you must check the CC BY 4.0 consent box.")
             return
 
         try:
-            row = save_pending_submission(
-                raw_bytes=selected_file.getvalue(),
-                material_class=material_class,
+            saved_rows = save_pending_scenes_batch(
+                files_bytes=[f.getvalue() for f in selected_files],
                 location=location,
-                notes=notes,
-                animal_visit=animal_visit,
                 cc_by_4_consent=cc_by_4_consent,
             )
         except Exception as exc:
-            st.error(f"Could not process image: {type(exc).__name__}: {exc}")
+            st.error(f"Could not process photo(s): {type(exc).__name__}: {exc}")
             return
 
         st.session_state["contrib_nonce"] = nonce + 1
         st.session_state["contrib_success"] = (
-            f"Thank you! Saved `{row['file_name']}` (EXIF stripped, max edge {row['max_dimension_px']}px) "
-            "to the local `pending_review/` queue for admin review."
+            f"Thank you! Saved **{len(saved_rows)}** scrubbed photo(s) (EXIF stripped, <= 1280px, "
+            "`Unlabeled`) to local `pending_review/raw_scenes/` for AI cropping and admin review."
         )
         st.rerun()
 
 
 def render_admin_tab() -> None:
-    """Render Tab 2: Password-protected admin moderation queue."""
+    """Render Tab 2: Password-protected admin moderation queue (raw scenes + AI crops)."""
     st.subheader("Admin Review Queue")
 
     admin_password = get_config_value("ADMIN_PASSWORD")
@@ -469,38 +553,88 @@ def render_admin_tab() -> None:
         st.info("No images are currently waiting in `pending_review/`.")
         return
 
-    st.caption(f"Pending review queue: **{len(pending_df)}** item(s) remaining — showing item 1 of {len(pending_df)}.")
+    crop_mask = pending_df["parent_image_id"].astype(str).str.strip().ne("")
+    crop_count = int(crop_mask.sum())
+    scene_count = len(pending_df) - crop_count
 
-    row = pending_df.iloc[0]
+    queue_filter = st.radio(
+        "Queue view",
+        options=[
+            f"All ({len(pending_df)})",
+            f"AI-Cropped Items ({crop_count})",
+            f"Raw Scenes ({scene_count})",
+        ],
+        horizontal=True,
+    )
+
+    if queue_filter.startswith("AI-Cropped"):
+        filtered_df = pending_df[crop_mask].reset_index(drop=True)
+    elif queue_filter.startswith("Raw Scenes"):
+        filtered_df = pending_df[~crop_mask].reset_index(drop=True)
+    else:
+        filtered_df = pending_df.reset_index(drop=True)
+
+    if filtered_df.empty:
+        st.info("No pending items match the selected filter.")
+        return
+
+    row = filtered_df.iloc[0]
     image_id = row["image_id"]
     safe_name = safe_image_name(row["file_name"])
-    img_path = PENDING_IMAGES_DIR / safe_name
+    img_path = resolve_pending_image_path(row, pending_dir=PENDING_DIR)
+    is_crop = is_ai_crop_row(row)
+
+    item_kind = "AI-Cropped Item" if is_crop else "Uncropped Raw Scene"
+    st.caption(
+        f"Showing item **1 of {len(filtered_df)}** in this view · Type: **{item_kind}**"
+    )
 
     img_col, meta_col = st.columns([3, 2])
     with img_col:
-        if img_path.exists():
+        if img_path is not None and img_path.exists():
             st.image(str(img_path), caption=safe_name, width="stretch")
         else:
-            st.error(f"Image file missing at `pending_review/images/{safe_name}`.")
+            st.error(f"Image file `{safe_name}` was not found in `pending_review/`.")
 
     with meta_col:
         st.markdown(f"**Image ID:** `{image_id}`")
         st.markdown(f"**Source:** `{row['source']}`")
         st.markdown(f"**Location:** {row['location'] or '—'}")
         st.markdown(f"**Timestamp (UTC):** `{row['timestamp']}`")
-        st.markdown(f"**CC BY 4.0 Consent:** `{row['cc_by_4_consent']}`")
         st.markdown(
-            f"**EXIF Stripped:** `{row['exif_stripped']}` | **Max Edge:** `{row['max_dimension_px']}px`"
+            f"**CC BY 4.0:** `{row['cc_by_4_consent']}` | "
+            f"**EXIF Stripped:** `{row['exif_stripped']}` | "
+            f"**Max Edge:** `{row['max_dimension_px']}px`"
         )
-        if row["notes"]:
-            st.markdown(f"**Notes:** {row['notes']}")
 
-        current_class = row["material_class"] if row["material_class"] in V1_CLASSES else "Other"
+        if is_crop:
+            st.markdown(f"**Parent Scene:** `{row['parent_image_id']}`")
+            st.markdown(f"**AI Confidence:** `{format_confidence(row['ai_confidence'])}`")
+            if row["bbox"]:
+                st.markdown(f"**BBox:** `{row['bbox']}`")
+        else:
+            st.caption(
+                "Tip: Run `python pipeline/auto_crop_label.py` to auto-crop multi-item scenes, "
+                "or assign a V1 class below to approve directly."
+            )
+
+        current_class = (
+            row["material_class"]
+            if row["material_class"] in PENDING_CLASS_OPTIONS
+            else UNLABELED_CLASS
+        )
         edited_class = st.selectbox(
-            "Material Class (editable)",
-            options=V1_CLASSES,
-            index=V1_CLASSES.index(current_class),
+            "Material Class (V1 required to approve)",
+            options=PENDING_CLASS_OPTIONS,
+            index=PENDING_CLASS_OPTIONS.index(current_class),
             key=f"review_class_{image_id}",
+        )
+        edited_item_name = st.text_input(
+            "Item Name (AI-suggested / editable)",
+            value=row["item_name"],
+            max_chars=120,
+            placeholder="e.g., chips_packet, plastic_water_bottle",
+            key=f"review_item_name_{image_id}",
         )
         current_animal = str(row["animal_visit"]).strip().lower() == "true"
         edited_animal = st.checkbox(
@@ -509,11 +643,16 @@ def render_admin_tab() -> None:
             key=f"review_animal_{image_id}",
         )
 
+        is_unlabeled = edited_class == UNLABELED_CLASS
+        if is_unlabeled:
+            st.warning("Assign a V1 material class before approving (cannot approve `Unlabeled`).")
+
         approve_col, reject_col = st.columns(2)
         with approve_col:
             approve_clicked = st.button(
                 "Approve",
                 type="primary",
+                disabled=is_unlabeled,
                 width="stretch",
                 key=f"approve_{image_id}",
             )
@@ -529,6 +668,7 @@ def render_admin_tab() -> None:
             image_id=image_id,
             updated_material_class=edited_class,
             updated_animal_visit=edited_animal,
+            updated_item_name=edited_item_name,
             hf_token=hf_token,
             hf_repo=hf_repo,
         )
@@ -567,7 +707,8 @@ def render_stats_tab() -> None:
     if approved_df.empty:
         st.info(
             "No approved images found in `approved/metadata.csv` yet. "
-            "Submit photos in **Contribute Data** and approve them in **Admin Review** to populate charts."
+            "Upload photos in **Contribute Data**, optionally run `pipeline/auto_crop_label.py`, "
+            "and approve them in **Admin Review** to populate charts."
         )
         return
 
@@ -604,6 +745,7 @@ def render_stats_tab() -> None:
             "image_id",
             "source",
             "material_class",
+            "item_name",
             "animal_visit",
             "location",
             "timestamp",
