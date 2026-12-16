@@ -1,0 +1,69 @@
+{
+  "_metadata": {
+    "description": "Empty packaging mass ranges (grams) for common Botswana waste items. Always report mass as a range (mass_min_g, mass_max_g), never a single exact value.",
+    "units": "grams",
+    "version": "1.0"
+  },
+  "items": {
+    "pet_bottle_330ml": {
+      "material_class": "PET",
+      "mass_min_g": 12.0,
+      "mass_max_g": 18.0,
+      "notes": "Empty 330ml PET soft-drink/water bottle with cap."
+    },
+    "pet_bottle_500ml": {
+      "material_class": "PET",
+      "mass_min_g": 15.0,
+      "mass_max_g": 24.0,
+      "notes": "Empty 500ml PET beverage bottle (e.g., Bonaqua, Coca-Cola)."
+    },
+    "pet_bottle_1l": {
+      "material_class": "PET",
+      "mass_min_g": 26.0,
+      "mass_max_g": 36.0,
+      "notes": "Empty 1L PET beverage bottle with cap."
+    },
+    "pet_bottle_2l": {
+      "material_class": "PET",
+      "mass_min_g": 42.0,
+      "mass_max_g": 54.0,
+      "notes": "Empty 2L PET soft-drink bottle with cap."
+    },
+    "aluminum_can_330ml": {
+      "material_class": "Metal",
+      "mass_min_g": 12.5,
+      "mass_max_g": 15.5,
+      "notes": "Empty standard 330ml aluminium beverage can."
+    },
+    "aluminum_can_440ml": {
+      "material_class": "Metal",
+      "mass_min_g": 15.0,
+      "mass_max_g": 18.5,
+      "notes": "Empty 440ml/500ml tall aluminium beverage can."
+    },
+    "hdpe_milk_bottle_2l": {
+      "material_class": "HDPE",
+      "mass_min_g": 45.0,
+      "mass_max_g": 65.0,
+      "notes": "Empty 2L opaque HDPE milk jug (e.g., Clover, Parmalat)."
+    },
+    "chips_packet_small": {
+      "material_class": "Other",
+      "mass_min_g": 4.0,
+      "mass_max_g": 9.0,
+      "notes": "Empty small multi-layer foil snack/chips packet (30g-45g retail size)."
+    },
+    "cardboard_carton_1l": {
+      "material_class": "Paper_Cardboard",
+      "mass_min_g": 25.0,
+      "mass_max_g": 38.0,
+      "notes": "Empty 1L UHT milk or juice carton (Tetra Pak / gable-top)."
+    },
+    "glass_bottle_330ml": {
+      "material_class": "Glass",
+      "mass_min_g": 185.0,
+      "mass_max_g": 240.0,
+      "notes": "Empty 330ml glass beverage bottle (e.g., St Louis, Savanna, soda)."
+    }
+  }
+}

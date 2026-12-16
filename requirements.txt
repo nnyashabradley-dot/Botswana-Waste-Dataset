@@ -1,4 +1,5 @@
 # Botswana Waste Dataset — Python dependencies
 # Keep this file updated as packages are installed into .venv.
 -r web_app/requirements.txt
+opencv-python>=4.10.0
 pytest>=9.0.0
