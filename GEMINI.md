@@ -2,6 +2,7 @@
 
 ## Project Mission
 Build Botswana's first open-source waste image dataset (CC BY 4.0) and an associated software pipeline.
+- **Public Hugging Face Dataset Repo:** `https://huggingface.co/datasets/Nyasha7ngorima/Botswana-Waste-Dataset` (`Nyasha7ngorima/Botswana-Waste-Dataset`)
 - **Core framing:** The hardware bin lid is the collection instrument; the dataset and local-vs-imported model benchmark are the primary contribution.
 - **My role:** Software pipeline, dataset architecture, web upload/review portal, and Blender CAD. A hardware partner handles physical fabrication.
 

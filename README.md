@@ -2,6 +2,8 @@
 
 Botswana's first open-source waste image dataset (**CC BY 4.0**) and accompanying software pipeline.
 
+- **Public Dataset (Hugging Face):** [Nyasha7ngorima/Botswana-Waste-Dataset](https://huggingface.co/datasets/Nyasha7ngorima/Botswana-Waste-Dataset)
+
 ## Project Mission
 
 Standard waste classification models trained on Western/imported datasets (such as TrashNet) often struggle with local packaging, lighting, and disposal conditions in Southern Africa. This project builds:
