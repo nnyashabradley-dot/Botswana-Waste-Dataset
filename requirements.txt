@@ -1,0 +1,2 @@
+# Botswana Waste Dataset — Python dependencies
+# Keep this file updated as packages are installed into .venv.

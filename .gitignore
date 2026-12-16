@@ -1,0 +1,56 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+
+# Python virtual environments and bytecode
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Raw dataset dumps and public upload quarantine
+data/raw/
+pending_review/
+
+# Bulk image files (only small doc samples in data/sample_images/ may be tracked)
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.png
+*.PNG
+*.webp
+*.WEBP
+*.bmp
+*.BMP
+*.tif
+*.tiff
+*.TIF
+*.TIFF
+*.heic
+*.HEIC
+!data/sample_images/
+!data/sample_images/**
+
+# Large model weights and checkpoints (store on Hugging Face Hub)
+*.tflite
+*.pt
+*.pth
+*.onnx
+*.h5
+*.ckpt
+*.safetensors
+
+# Blender auto-backups
+*.blend1
+*.blend2
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

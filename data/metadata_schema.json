@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://botswana-waste-dataset.org/schemas/metadata_schema.v1.json",
+  "title": "Botswana Waste Dataset Record Metadata (V1)",
+  "description": "Metadata schema for each image record in the Botswana Waste Dataset (CC BY 4.0). Enforces strict separation between bin_in_situ and community_upload records, V1 practical local waste classes, range-based mass estimates, and privacy/consent flags.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "image_id",
+    "file_name",
+    "source",
+    "material_class",
+    "animal_visit",
+    "mass_min_g",
+    "mass_max_g",
+    "location",
+    "timestamp",
+    "cc_by_4_consent"
+  ],
+  "properties": {
+    "image_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique identifier for the dataset record (e.g., UUID or site-prefixed capture ID)."
+    },
+    "file_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative filename of the scrubbed, resized (<=1280px) image stored in the Hugging Face dataset repository."
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "bin_in_situ",
+        "community_upload"
+      ],
+      "description": "Origin of the image. 'bin_in_situ' = captured inside the 45-degree mirror bin chamber; 'community_upload' = submitted via web_app/. Never mix community_upload into the mirror mass-estimation pipeline or held-out in-situ benchmark test set."
+    },
+    "material_class": {
+      "type": "string",
+      "enum": [
+        "PET",
+        "HDPE",
+        "Metal",
+        "Paper_Cardboard",
+        "Glass",
+        "Organic",
+        "Other"
+      ],
+      "description": "Primary V1 local waste material class."
+    },
+    "animal_visit": {
+      "type": "boolean",
+      "default": false,
+      "description": "True if an animal (e.g., bird, rodent, dog, monkey) is present or triggered the capture."
+    },
+    "mass_min_g": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Lower bound of the estimated item mass in grams. Mass must always be reported as a range (mass_min_g, mass_max_g), never a single exact number."
+    },
+    "mass_max_g": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Upper bound of the estimated item mass in grams (must be >= mass_min_g when both are non-null)."
+    },
+    "mass_estimation_method": {
+      "type": "string",
+      "enum": [
+        "lookup_table",
+        "mirror_volume",
+        "manual_scale",
+        "none"
+      ],
+      "default": "none",
+      "description": "Method used to derive the mass range. Prefer 'lookup_table' for known local packaging; fall back to 'mirror_volume' for bin_in_situ records only."
+    },
+    "location": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 120,
+      "description": "Coarse location or deployment site label (e.g., 'Gaborone - Main Mall'). Never store precise GPS coordinates."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Capture or submission timestamp in ISO 8601 UTC format (e.g., '2026-12-16T11:30:00Z')."
+    },
+    "cc_by_4_consent": {
+      "type": "boolean",
+      "description": "Explicit confirmation that the image may be published under the Creative Commons Attribution 4.0 International (CC BY 4.0) license."
+    },
+    "review_status": {
+      "type": "string",
+      "enum": [
+        "pending_review",
+        "approved",
+        "rejected"
+      ],
+      "default": "pending_review",
+      "description": "Moderation state. Public uploads must enter 'pending_review' before promotion to the production dataset."
+    },
+    "exif_stripped": {
+      "type": "boolean",
+      "default": true,
+      "description": "Confirms EXIF/GPS metadata has been stripped prior to storage."
+    },
+    "max_dimension_px": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1280,
+      "description": "Longest edge of the saved image in pixels (capped at 1280px)."
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 500,
+      "description": "Optional free-text notes from the annotator or reviewer (e.g., local brand/packaging type, occlusion, contamination)."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "source": {
+            "const": "community_upload"
+          }
+        },
+        "required": [
+          "source"
+        ]
+      },
+      "then": {
+        "properties": {
+          "cc_by_4_consent": {
+            "const": true
+          },
+          "mass_estimation_method": {
+            "enum": [
+              "lookup_table",
+              "manual_scale",
+              "none"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
