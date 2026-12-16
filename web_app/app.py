@@ -14,7 +14,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, hf_hub_download
 from PIL import Image, ImageOps
 
 # ---------------------------------------------------------------------------
@@ -31,6 +31,26 @@ PENDING_METADATA_CSV = PENDING_DIR / "metadata.csv"
 APPROVED_DIR = REPO_ROOT / "approved"
 APPROVED_IMAGES_DIR = APPROVED_DIR / "images"
 APPROVED_METADATA_CSV = APPROVED_DIR / "metadata.csv"
+APPROVED_RAW_IMAGES_DIR = APPROVED_DIR / "raw_images"
+APPROVED_RAW_METADATA_CSV = APPROVED_RAW_IMAGES_DIR / "metadata.csv"
+
+RAW_METADATA_COLUMNS = [
+    "image_id",
+    "file_name",
+    "source",
+    "material_class",
+    "animal_visit",
+    "mass_min_g",
+    "mass_max_g",
+    "mass_estimation_method",
+    "location",
+    "timestamp",
+    "cc_by_4_consent",
+    "review_status",
+    "exif_stripped",
+    "max_dimension_px",
+    "notes",
+]
 
 DEFAULT_HF_DATASET_REPO = "Nyasha7ngorima/Botswana-Waste-Dataset"
 MAX_IMAGE_DIM = 1280
@@ -391,6 +411,143 @@ def reject_pending_item(
     return True, f"Rejected and removed '{safe_name}' from pending_review/."
 
 
+def _load_raw_metadata_df(csv_path: Path) -> pd.DataFrame:
+    """Load raw_images/metadata.csv preserving exact raw metadata column order."""
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return pd.DataFrame(columns=RAW_METADATA_COLUMNS)
+    df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+    for col in RAW_METADATA_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    return df[RAW_METADATA_COLUMNS].copy()
+
+
+def _save_raw_metadata_df(df: pd.DataFrame, csv_path: Path) -> None:
+    """Atomically save raw_images/metadata.csv."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = df.reindex(columns=RAW_METADATA_COLUMNS, fill_value="")
+    tmp_path = csv_path.with_suffix(".csv.tmp")
+    ordered.to_csv(tmp_path, index=False)
+    os.replace(tmp_path, csv_path)
+
+
+def upload_raw_scene_to_hf_raw_images(
+    image_id: str,
+    pending_dir: Path = PENDING_DIR,
+    approved_dir: Path = APPROVED_DIR,
+    hf_token: str = "",
+    hf_repo: str = "",
+    api: HfApi | None = None,
+) -> tuple[bool, str]:
+    """Move a reviewed raw scene to approved/raw_images/ and upload to HF raw_images/.
+
+    Keeps unlabeled raw scenes strictly separate from the clean labeled
+    approved/metadata.csv and root metadata.csv on Hugging Face.
+    """
+    pending_csv = pending_dir / "metadata.csv"
+    pending_df = load_metadata_df(pending_csv)
+    matches = pending_df.index[pending_df["image_id"] == image_id].tolist()
+    if not matches:
+        return False, f"Pending item '{image_id}' was not found."
+
+    idx = matches[0]
+    row = pending_df.loc[idx].to_dict()
+    safe_name = safe_image_name(row["file_name"])
+
+    src_img = resolve_pending_image_path(row, pending_dir=pending_dir)
+    if src_img is None or not src_img.exists():
+        return False, f"Pending image file '{safe_name}' is missing on disk."
+
+    dst_raw_dir = approved_dir / "raw_images"
+    dst_raw_dir.mkdir(parents=True, exist_ok=True)
+    dst_img = dst_raw_dir / safe_name
+    raw_csv = dst_raw_dir / "metadata.csv"
+
+    shutil.move(str(src_img), str(dst_img))
+
+    raw_record = {
+        "image_id": row["image_id"],
+        "file_name": safe_name,
+        "source": row["source"] or "community_upload",
+        "material_class": UNLABELED_CLASS,
+        "animal_visit": row.get("animal_visit", "False") or "False",
+        "mass_min_g": "",
+        "mass_max_g": "",
+        "mass_estimation_method": "none",
+        "location": row.get("location", "Gaborone") or "Gaborone",
+        "timestamp": row.get("timestamp", ""),
+        "cc_by_4_consent": row.get("cc_by_4_consent", "True") or "True",
+        "review_status": "pending_review",
+        "exif_stripped": row.get("exif_stripped", "True") or "True",
+        "max_dimension_px": row.get("max_dimension_px", ""),
+        "notes": row.get("notes", ""),
+    }
+
+    local_raw_df = _load_raw_metadata_df(raw_csv)
+    updated_raw_df = pd.concat([local_raw_df, pd.DataFrame([raw_record])], ignore_index=True)
+    updated_raw_df = updated_raw_df.drop_duplicates(subset=["file_name"], keep="last").reset_index(
+        drop=True
+    )
+    _save_raw_metadata_df(updated_raw_df, raw_csv)
+
+    remaining_df = pending_df.drop(index=idx).reset_index(drop=True)
+    save_metadata_df(remaining_df, pending_csv)
+
+    can_upload = api is not None or (
+        is_configured_secret(hf_token) and is_configured_secret(hf_repo)
+    )
+    if can_upload:
+        try:
+            hf_api = api or HfApi(token=hf_token)
+            if api is None:
+                try:
+                    remote_path = hf_hub_download(
+                        repo_id=hf_repo,
+                        filename="raw_images/metadata.csv",
+                        repo_type="dataset",
+                        token=hf_token,
+                    )
+                    remote_df = _load_raw_metadata_df(Path(remote_path))
+                    merged = pd.concat([remote_df, updated_raw_df], ignore_index=True)
+                    merged = merged.drop_duplicates(subset=["file_name"], keep="last").reset_index(
+                        drop=True
+                    )
+                    _save_raw_metadata_df(merged, raw_csv)
+                except Exception:
+                    pass
+
+            hf_api.upload_file(
+                path_or_fileobj=str(dst_img),
+                path_in_repo=f"raw_images/{safe_name}",
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=f"Add reviewed raw scene raw_images/{safe_name}",
+            )
+            hf_api.upload_file(
+                path_or_fileobj=str(raw_csv),
+                path_in_repo="raw_images/metadata.csv",
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=f"Update raw_images/metadata.csv with {image_id}",
+            )
+            return (
+                True,
+                f"Uploaded '{safe_name}' to raw_images/{safe_name} and updated raw_images/metadata.csv on {hf_repo}.",
+            )
+        except Exception as exc:
+            return (
+                True,
+                f"Saved reviewed raw scene '{safe_name}' locally in approved/raw_images/, "
+                f"but Hugging Face upload failed: {type(exc).__name__}: {exc}",
+            )
+
+    return (
+        True,
+        f"Saved reviewed raw scene '{safe_name}' locally to approved/raw_images/. "
+        "(Local mode: set HF_TOKEN and HF_DATASET_REPO in .env to upload to HF raw_images/.)",
+    )
+
+
 def format_confidence(raw_conf: str) -> str:
     """Format an ai_confidence string as a clean percentage."""
     text = str(raw_conf).strip()
@@ -645,13 +802,32 @@ def render_admin_tab() -> None:
 
         is_unlabeled = edited_class == UNLABELED_CLASS
         if is_unlabeled:
-            st.warning("Assign a V1 material class before approving (cannot approve `Unlabeled`).")
+            if is_crop:
+                st.warning("Assign a V1 material class before approving (cannot approve `Unlabeled`).")
+            else:
+                st.info(
+                    "Raw scene is `Unlabeled`: send it straight to **HF `raw_images/`** below, "
+                    "or assign a V1 class to approve into the labeled dataset."
+                )
+
+        upload_raw_clicked = False
+        if not is_crop:
+            upload_raw_clicked = st.button(
+                "Upload to HF raw_images/",
+                type="primary" if is_unlabeled else "secondary",
+                width="stretch",
+                help=(
+                    "Keep unlabeled and send this reviewed raw scene to raw_images/ on "
+                    "Hugging Face (separate from the clean labeled metadata.csv)."
+                ),
+                key=f"upload_raw_{image_id}",
+            )
 
         approve_col, reject_col = st.columns(2)
         with approve_col:
             approve_clicked = st.button(
                 "Approve",
-                type="primary",
+                type="primary" if not is_unlabeled else "secondary",
                 disabled=is_unlabeled,
                 width="stretch",
                 key=f"approve_{image_id}",
@@ -662,6 +838,16 @@ def render_admin_tab() -> None:
                 width="stretch",
                 key=f"reject_{image_id}",
             )
+
+    if upload_raw_clicked:
+        ok, message = upload_raw_scene_to_hf_raw_images(
+            image_id=image_id,
+            hf_token=hf_token,
+            hf_repo=hf_repo,
+        )
+        level = "success" if ok and "failed" not in message.lower() else ("warning" if ok else "error")
+        st.session_state["admin_feedback"] = (level, message)
+        st.rerun()
 
     if approve_clicked:
         ok, message = approve_pending_item(

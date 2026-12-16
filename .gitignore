@@ -14,10 +14,11 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Raw dataset dumps, upload quarantine, and local approved staging
+# Raw dataset dumps, upload quarantine, and local approved/raw staging
 data/raw/
 pending_review/
 approved/
+raw_images/
 
 # Bulk image files (only small doc samples in data/sample_images/ may be tracked)
 *.jpg

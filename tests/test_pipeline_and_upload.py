@@ -16,7 +16,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "web_app"))
 
 import app as web_app  # noqa: E402
-from pipeline import auto_crop_label  # noqa: E402
+from pipeline import auto_crop_label, upload_raw_images  # noqa: E402
 
 
 def _make_jpeg_with_exif(size: tuple[int, int] = (2000, 1200)) -> bytes:
@@ -276,3 +276,113 @@ def test_auto_crop_label_dry_run_creates_schema_valid_crops_and_approves(tmp_pat
     ok_rej, _ = web_app.reject_pending_item(second_crop_id, pending_dir=pending_dir)
     assert ok_rej
     assert not (pending_dir / "images" / crops_df.loc[1, "file_name"]).exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. Raw scene upload to HF raw_images/ tests
+# ---------------------------------------------------------------------------
+def test_upload_raw_images_dry_run_and_missing_config(tmp_path: Path) -> None:
+    pending_dir = tmp_path / "pending_review"
+    rows = web_app.save_pending_scenes_batch(
+        [_make_jpeg_with_exif((900, 700)), _make_jpeg_with_exif((800, 600))],
+        location="Maun",
+        cc_by_4_consent=True,
+        pending_dir=pending_dir,
+    )
+
+    # Dry-run succeeds even without HF_TOKEN
+    dry_result = upload_raw_images.upload_raw_scenes(
+        pending_dir=pending_dir,
+        hf_token="",
+        hf_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+        dry_run=True,
+    )
+    assert dry_result["dry_run"] is True
+    assert dry_result["uploaded"] is False
+    assert len(dry_result["files"]) == 2
+    df = dry_result["metadata_df"]
+    assert set(df["material_class"]) == {"Unlabeled"}
+    assert set(df["source"]) == {"community_upload"}
+    assert set(df["location"]) == {"Maun"}
+    assert set(df["cc_by_4_consent"]) == {"True"}
+    assert set(df["file_name"]) == {r["file_name"] for r in rows}
+
+    # Live upload without HF_TOKEN raises clear MissingConfigError
+    with pytest.raises(upload_raw_images.MissingConfigError):
+        upload_raw_images.upload_raw_scenes(
+            pending_dir=pending_dir,
+            hf_token="",
+            hf_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+            dry_run=False,
+        )
+
+
+def test_upload_raw_images_folder_and_admin_raw_button(tmp_path: Path) -> None:
+    pending_dir = tmp_path / "pending_review"
+    approved_dir = tmp_path / "approved"
+
+    row1 = web_app.save_pending_scene(
+        raw_bytes=_make_jpeg_with_exif((640, 480)),
+        location="Gaborone",
+        cc_by_4_consent=True,
+        pending_dir=pending_dir,
+    )
+    row2 = web_app.save_pending_scene(
+        raw_bytes=_make_jpeg_with_exif((640, 480)),
+        location="Kasane",
+        cc_by_4_consent=True,
+        pending_dir=pending_dir,
+    )
+
+    # 1. Batch upload_folder call via fake HfApi
+    folder_calls: list[dict] = []
+
+    class FakeFolderApi:
+        def upload_folder(self, **kwargs):
+            staged_files = sorted(p.name for p in Path(kwargs["folder_path"]).iterdir())
+            folder_calls.append({"kwargs": kwargs, "staged_files": staged_files})
+
+    res = upload_raw_images.upload_raw_scenes(
+        pending_dir=pending_dir,
+        hf_token="dummy_token_for_unit_test",
+        hf_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+        dry_run=False,
+        api=FakeFolderApi(),  # type: ignore[arg-type]
+    )
+    assert res["uploaded"] is True
+    assert len(folder_calls) == 1
+    assert folder_calls[0]["kwargs"]["path_in_repo"] == "raw_images"
+    assert folder_calls[0]["kwargs"]["repo_type"] == "dataset"
+    assert "metadata.csv" in folder_calls[0]["staged_files"]
+    assert row1["file_name"] in folder_calls[0]["staged_files"]
+
+    # 2. Admin Review "Upload to HF raw_images/" button helper (with fake HfApi)
+    file_calls: list[dict] = []
+
+    class FakeFileApi:
+        def upload_file(self, **kwargs):
+            file_calls.append(kwargs)
+
+    ok, msg = web_app.upload_raw_scene_to_hf_raw_images(
+        image_id=row2["image_id"],
+        pending_dir=pending_dir,
+        approved_dir=approved_dir,
+        hf_token="dummy_token_for_unit_test",
+        hf_repo="Nyasha7ngorima/Botswana-Waste-Dataset",
+        api=FakeFileApi(),  # type: ignore[arg-type]
+    )
+    assert ok
+    assert "raw_images/" in msg
+    assert not (pending_dir / "raw_scenes" / row2["file_name"]).exists()
+    assert (approved_dir / "raw_images" / row2["file_name"]).exists()
+    # Clean labeled approved/metadata.csv must remain untouched
+    assert not (approved_dir / "metadata.csv").exists()
+    raw_df = web_app._load_raw_metadata_df(approved_dir / "raw_images" / "metadata.csv")
+    assert len(raw_df) == 1
+    assert raw_df.loc[0, "material_class"] == "Unlabeled"
+    assert raw_df.loc[0, "location"] == "Kasane"
+    assert [c["path_in_repo"] for c in file_calls] == [
+        f"raw_images/{row2['file_name']}",
+        "raw_images/metadata.csv",
+    ]
+
