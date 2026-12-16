@@ -26,6 +26,7 @@ Keep the repository organized as follows:
 
 ## Engineering & Safety Rules
 - **Plan before coding:** For any multi-file change, propose a short plan first and wait for approval.
+- **Autopilot Mode:** Whenever a user prompt begins with `AUTOPILOT MODE`, override the wait-for-approval pause and execute all requested milestones sequentially without stopping for intermediate confirmation, while still running verification checks and respecting all data, secret, and Git safety constraints.
 - **Virtual environments:** Always use a local `.venv` (via `uv` or `python -m venv`) when installing Python packages. Keep `requirements.txt` updated.
 - **Secrets:** Never hardcode or print Hugging Face tokens, passwords, or API keys. Read them from `.env` (locally) or environment secrets (in Hugging Face Spaces), and verify `.env` is in `.gitignore`.
 - **Git safety:** Never run `git push --force`, `git reset --hard`, or delete data directories without explicit confirmation.
