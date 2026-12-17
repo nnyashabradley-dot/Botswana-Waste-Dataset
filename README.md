@@ -10,7 +10,17 @@ Standard waste classification models trained on Western/imported datasets (such 
 
 1. **An open-source local waste image dataset** grounded in Botswana's real packaging and waste stream (`PET`, `HDPE`, `Metal`, `Paper_Cardboard`, `Glass`, `Organic`, `Other`, plus an `Animal_Visit` flag).
 2. **A local-vs-imported model benchmark** comparing imported baselines (e.g., TrashNet) against locally fine-tuned edge models (TFLite).
-3. **A calibrated capture & software pipeline** where the hardware bin lid (with a 45° mirror chamber) serves as the collection instrument, paired with mass-range estimation and a moderated community upload portal.
+3. **A calibrated capture & autonomous software pipeline** where the hardware bin lid (with a 45° mirror chamber) serves as the collection instrument, paired with range-based mass estimation, a public upload & community verification portal, and nightly quality-gated Hugging Face ingestion.
+
+## Sample Preview
+
+Tiny EXIF-scrubbed documentation thumbnails (`<= 480px`) from initial Botswana waste captures (full resolution images live on [Hugging Face](https://huggingface.co/datasets/Nyasha7ngorima/Botswana-Waste-Dataset)):
+
+| Sample 1 | Sample 2 | Sample 3 |
+| :---: | :---: | :---: |
+| ![Sample waste scene 1](data/sample_images/sample_01.jpg) | ![Sample waste scene 2](data/sample_images/sample_02.jpg) | ![Sample waste scene 3](data/sample_images/sample_03.jpg) |
+| **Sample 4** | **Sample 5** | **Sample 6** |
+| ![Sample waste scene 4](data/sample_images/sample_04.jpg) | ![Sample waste scene 5](data/sample_images/sample_05.jpg) | ![Sample waste scene 6](data/sample_images/sample_06.jpg) |
 
 ## Repository Structure
 

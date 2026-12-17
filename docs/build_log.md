@@ -32,10 +32,20 @@ Chronological log of software pipeline, dataset architecture, CAD, and hardware 
   - Added optional private `HF_STAGING_REPO` mirroring in [`web_app/app.py`](../web_app/app.py) to persist pending uploads across ephemeral cloud restarts while strictly refusing to mirror unreviewed photos to the public dataset repo.
   - Built [`pipeline/build_hf_dataset_card.py`](../pipeline/build_hf_dataset_card.py) and generated the publication-ready [`docs/HF_DATASET_CARD.md`](HF_DATASET_CARD.md) with CC BY 4.0 YAML frontmatter, auto-synced schema table, packaging mass ranges, and privacy protocol.
 
+## 2026-12-17 — Autonomous Ingestion, Community Verification & Production Handoff
+
+- **Autonomous Quality-Gated Ingestion:** Built [`pipeline/auto_ingest.py`](../pipeline/auto_ingest.py) (OpenCV Laplacian blur rejection, 64-bit perceptual dHash deduplication, optional detector confidence routing to `raw_images/` and `auto_approved`) and scheduled nightly GitHub Action [`.github/workflows/auto_ingest.yml`](../.github/workflows/auto_ingest.yml) (`00:00 UTC` / `02:00 CAT` + manual `workflow_dispatch`).
+- **Community Verification Portal:** Added the public **Community Verify** tab to [`web_app/app.py`](../web_app/app.py) (3 confirming votes auto-promote to `community_verified`; 2 spam flags hide items from public verification) and expanded [`data/metadata_schema.json`](../data/metadata_schema.json) with `auto_approved`, `community_verified`, `image_dhash`, `verification_votes`, and `spam_flags`.
+- **Live Hugging Face Dataset Card & Repo Polish:**
+  - Published [`docs/HF_DATASET_CARD.md`](HF_DATASET_CARD.md) as `README.md` at the root of [`Nyasha7ngorima/Botswana-Waste-Dataset`](https://huggingface.co/datasets/Nyasha7ngorima/Botswana-Waste-Dataset).
+  - Generated 6 compressed, EXIF-free documentation thumbnails (`<= 480px`, `18–31 KB` each) in `data/sample_images/` and added a 3-column sample gallery to the root [`README.md`](../README.md).
+- **Handoff Status:** The autonomous Streamlit web portal, private `HF_STAGING_REPO` cloud staging workflow, nightly GitHub Actions ingestion pipeline, and live Hugging Face dataset card are all complete, verified (`22/22` pytest tests passing), and live.
+
 ### Completed & Upcoming Milestones
 
-- [x] **Web Portal (`web_app/`):** Effortless multi-photo upload, EXIF scrubbing, cloud staging support, admin review (`raw_images/` + labeled approval), and dataset stats dashboard.
+- [x] **Web Portal (`web_app/`):** Effortless multi-photo upload, EXIF scrubbing, private cloud staging (`HF_STAGING_REPO`), public **Community Verify** (3-vote promotion / 2-flag spam hiding), admin review (`raw_images/` + labeled approval), and dataset stats dashboard.
+- [x] **Autonomous Ingestion (`.github/workflows/auto_ingest.yml` + `pipeline/auto_ingest.py`):** Nightly blur + perceptual dHash + confidence-routed promotion from private staging to public Hugging Face dataset.
 - [x] **Capture App (`capture_app/`):** Motion-triggered 3-frame burst capture with Laplacian sharpness selection and `bin_in_situ` logging.
-- [x] **Pipeline (`pipeline/`):** Auto-crop/label, raw scenes HF uploader, weighed + 45°-mirror mass range estimation, zero-shot confidence routing, local-vs-imported benchmark, and HF dataset card generator.
+- [x] **Pipeline (`pipeline/`):** Auto-crop/label, raw scenes HF uploader, weighed + 45°-mirror mass range estimation, zero-shot confidence routing, local-vs-imported benchmark, and live HF dataset card (`README.md`).
 - [ ] **CAD (`cad/`):** Blender v1 bin-lid + 45° mirror chamber model and dimensioned orthographic cut sheets for hardware partner fabrication.
 - [ ] **Field Deployment & Real Benchmark:** Deploy physical bin lid in Gaborone, collect real `bin_in_situ` ground truth, and re-run `pipeline/train_compare.py` with TFLite edge export.
