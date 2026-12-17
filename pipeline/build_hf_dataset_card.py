@@ -100,16 +100,16 @@ The dataset uses 7 practical local waste classes plus an `animal_visit` flag (av
 | `Other` | Multi-layer foil chips packets, styrofoam containers, textiles, unidentifiable items |
 | `animal_visit` *(boolean flag)* | Flags captures triggered by or containing animals (birds, rodents, dogs, monkeys) |
 
-## 3. Dataset Structure & Strict Source Separation
+## 3. Dataset Structure, Scene Types & Strict Source Separation
 
-Every dataset record carries a mandatory `source` field enforcing strict provenance separation:
+Every dataset record carries a mandatory `source` field enforcing strict provenance separation, paired with `scene_type` and multi-label `present_classes` support:
 
-1. **`bin_in_situ`**: Motion-triggered burst captures (sharpest frame via Laplacian variance) taken inside the calibrated 45° mirror bin chamber.
-2. **`community_upload`**: Publicly contributed waste photos submitted via the Streamlit web portal.
+1. **`bin_in_situ` (`scene_type="single_item"`):** Motion-triggered burst captures (sharpest frame via Laplacian variance) taken inside the calibrated 45° mirror bin chamber for single-item classification, mass-range estimation, and the held-out in-situ benchmark.
+2. **`community_upload` (`scene_type="clustered_bin"`):** Publicly contributed waste photos submitted via the Streamlit web portal. Messy multi-item bin photos are tagged at the **scene level** using a multi-label V1 checklist (`present_classes` + per-class `class_confidences`) without fragile cropping; scenes with multiple visible waste categories record `material_class="Multi_Class"` alongside the full `present_classes` array.
 
 **Repository layout on Hugging Face:**
-- `data/images/` + root `metadata.csv`: Admin-approved, V1-labeled dataset records.
-- `raw_images/` + `raw_images/metadata.csv`: Admin-reviewed, EXIF-scrubbed raw multi-item scenes (`material_class="Unlabeled"`) preserved separately for future cropping and open-vocabulary labeling without contaminating the clean labeled benchmark.
+- `data/images/` + root `metadata.csv`: Promoted dataset records (`approved`, `auto_approved`, or `community_verified`), supporting both single-item `bin_in_situ` images and multi-label `clustered_bin` scenes.
+- `raw_images/` + `raw_images/metadata.csv`: Reviewed, EXIF-scrubbed unlabeled scenes (`material_class="Unlabeled"`) stored separately from the labeled dataset.
 
 **Hard benchmark & modeling rules:**
 - `community_upload` images are **never** mixed into the 45° mirror mass-estimation pipeline.

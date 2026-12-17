@@ -1,17 +1,26 @@
-"""Autonomous ingestion, quality gating, and promotion pipeline.
+"""Autonomous scene-level multi-label ingestion and quality-gating pipeline.
 
-Pulls pending community uploads from ``HF_STAGING_REPO`` (or an offline
-``--local-dir``), runs automated quality gates:
+Pulls pending ``community_upload`` scenes from ``HF_STAGING_REPO`` (or an
+offline ``--local-dir``), runs automated quality gates:
   1. Blur check via OpenCV Laplacian variance (``--min-sharpness``)
   2. Perceptual duplicate check via 64-bit dHash (``--max-hamming``)
-  3. Optional open-vocabulary waste detection (``none``, ``dry_run``,
-     ``yolo_world``, or ``hf_zero_shot``)
+  3. Scene-level multi-label waste tagging (``yolo_world``, ``hf_zero_shot``,
+     ``dry_run``, or ``none``) — tags all visible V1 waste categories across
+     the full scene WITHOUT cropping individual items, and rejects/quarantines
+     photos with zero detected waste (empty ``present_classes``).
 
-Promotes passing scenes to ``raw_images/`` and high-confidence labeled items
-(``>= --auto-approve-conf``) to the approved dataset with
-``review_status="auto_approved"``, while leaving borderline items in staging
-for Community Verification. Strictly preserves ``source`` separation
-(``community_upload`` vs. ``bin_in_situ``).
+Auto-promotion routing:
+  - When ``present_classes`` is non-empty and ALL detected classes meet
+    ``--auto-approve-conf``, promotes the full scrubbed scene to
+    ``Nyasha7ngorima/Botswana-Waste-Dataset`` with ``scene_type="clustered_bin"``,
+    ``present_classes``, ``class_confidences``, ``material_class`` (the single
+    class if len==1 else ``"Multi_Class"``), and ``review_status="auto_approved"``.
+  - Otherwise, stores the AI's suggested ``present_classes`` and
+    ``class_confidences`` back in staging metadata so visitors can confirm or
+    fix the checklist in Community Verify.
+
+Strictly keeps ``source="community_upload"`` separated from ``bin_in_situ``
+single-item pipelines.
 """
 
 from __future__ import annotations
@@ -22,8 +31,7 @@ import os
 import shutil
 import sys
 import tempfile
-import uuid
-from datetime import datetime, timezone
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -43,14 +51,12 @@ from pipeline.auto_crop_label import (
     IMAGE_EXTENSIONS,
     V1_CLASSES,
     build_detector,
-    clamp_and_pad_bbox,
-    normalize_item_name,
-    save_clean_crop,
 )
 
 DEFAULT_PENDING_DIR = REPO_ROOT / "pending_review"
 DEFAULT_APPROVED_DIR = REPO_ROOT / "approved"
 DEFAULT_HF_DATASET_REPO = "Nyasha7ngorima/Botswana-Waste-Dataset"
+MULTI_CLASS_LABEL = "Multi_Class"
 
 METADATA_COLUMNS = [
     "image_id",
@@ -74,6 +80,9 @@ METADATA_COLUMNS = [
     "image_dhash",
     "verification_votes",
     "spam_flags",
+    "scene_type",
+    "present_classes",
+    "class_confidences",
     "notes",
 ]
 
@@ -93,6 +102,9 @@ RAW_METADATA_COLUMNS = [
     "exif_stripped",
     "max_dimension_px",
     "image_dhash",
+    "scene_type",
+    "present_classes",
+    "class_confidences",
     "notes",
 ]
 
@@ -104,9 +116,103 @@ PLACEHOLDER_SECRETS = {
 }
 
 
+@dataclass(frozen=True)
+class MultiLabelTagResult:
+    """Scene-level multi-label tagging output (no cropping)."""
+
+    present_classes: list[str]
+    class_confidences: dict[str, float]
+
+
 def is_configured(value: str | None) -> bool:
     """Return True if an env variable is non-empty and not an example placeholder."""
     return bool(value and value.strip() and value.strip() not in PLACEHOLDER_SECRETS)
+
+
+def summarize_material_class(present_classes: list[str]) -> str:
+    """Derive summary material_class from present_classes."""
+    ordered = normalize_present_classes(present_classes)
+    if not ordered:
+        return "Unlabeled"
+    if len(ordered) == 1:
+        return ordered[0]
+    return MULTI_CLASS_LABEL
+
+
+def normalize_present_classes(classes: list[str] | set[str] | None) -> list[str]:
+    """Return deduplicated V1 classes in canonical order."""
+    if not classes:
+        return []
+    valid = {str(c).strip() for c in classes if str(c).strip() in V1_CLASSES}
+    return [c for c in V1_CLASSES if c in valid]
+
+
+def parse_present_classes(raw_val: Any) -> list[str]:
+    """Parse present_classes from a JSON string, comma string, or list."""
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, (list, tuple, set)):
+        return normalize_present_classes(list(raw_val))
+    text = str(raw_val).strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return normalize_present_classes(parsed)
+    except json.JSONDecodeError:
+        pass
+    return normalize_present_classes([part.strip() for part in text.split(",") if part.strip()])
+
+
+def parse_class_confidences(raw_val: Any) -> dict[str, float]:
+    """Parse class_confidences from a JSON string or dict."""
+    if raw_val is None:
+        return {}
+    data = raw_val
+    if not isinstance(data, dict):
+        text = str(raw_val).strip()
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    cleaned: dict[str, float] = {}
+    for k, v in data.items():
+        if k in V1_CLASSES:
+            try:
+                cleaned[k] = round(max(0.0, min(1.0, float(v))), 4)
+            except (TypeError, ValueError):
+                continue
+    return cleaned
+
+
+def tag_scene_multilabel(
+    image: Image.Image,
+    detector: BaseDetector,
+) -> MultiLabelTagResult:
+    """Run a detector across the full scene and aggregate unique V1 classes + max confidence.
+
+    Does NOT crop the image.
+    """
+    detections = detector.detect(image)
+    best_conf_by_class: dict[str, float] = {}
+
+    for det in detections:
+        cls = det.material_class if det.material_class in V1_CLASSES else "Other"
+        conf = round(max(0.0, min(1.0, float(det.confidence))), 4)
+        if cls not in best_conf_by_class or conf > best_conf_by_class[cls]:
+            best_conf_by_class[cls] = conf
+
+    ordered_classes = [c for c in V1_CLASSES if c in best_conf_by_class]
+    ordered_confidences = {c: best_conf_by_class[c] for c in ordered_classes}
+    return MultiLabelTagResult(
+        present_classes=ordered_classes,
+        class_confidences=ordered_confidences,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +344,6 @@ def collect_known_hashes(
                 if clean:
                     hashes.add(clean)
 
-    # Also hash any approved image files missing an image_dhash column entry
     for folder in (approved_dir / "images", approved_dir / "raw_images"):
         if folder.exists():
             for p in folder.iterdir():
@@ -260,6 +365,8 @@ def _discover_untracked_raw_scenes(
         return pending_df
 
     tracked_names = {str(n).strip() for n in pending_df["file_name"].tolist() if str(n).strip()}
+    from datetime import datetime, timezone
+
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     extra_rows: list[dict[str, Any]] = []
 
@@ -290,6 +397,9 @@ def _discover_untracked_raw_scenes(
                     "image_dhash": "",
                     "verification_votes": "0",
                     "spam_flags": "0",
+                    "scene_type": "clustered_bin",
+                    "present_classes": "",
+                    "class_confidences": "",
                     "notes": "",
                 }
             )
@@ -300,7 +410,7 @@ def _discover_untracked_raw_scenes(
 
 
 # ---------------------------------------------------------------------------
-# Core Autonomous Ingestion Engine
+# Core Scene-Level Multi-Label Autonomous Ingestion Engine
 # ---------------------------------------------------------------------------
 def ingest_pending_directory(
     pending_dir: Path,
@@ -309,14 +419,20 @@ def ingest_pending_directory(
     min_sharpness: float = 35.0,
     max_hamming: int = 4,
     auto_approve_conf: float = 0.85,
-    padding_ratio: float = 0.05,
-    min_box_px: int = 16,
     dry_run: bool = False,
     known_hashes: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Run blur, dHash duplicate, and optional detector gates over a local pending_review/ dir.
+    """Run blur, dHash duplicate, and scene-level multi-label gates over pending_review/.
 
-    Returns a detailed summary dict including promoted file paths and counts.
+    For ``community_upload`` scenes, runs scene-level multi-label tagging across
+    the full photo WITHOUT cropping:
+      - If ``present_classes`` is empty -> quarantined (``rejected_no_waste``).
+      - If ``present_classes`` is non-empty and ALL classes >= ``auto_approve_conf`` ->
+        auto-promotes full scene with ``scene_type="clustered_bin"``,
+        ``present_classes``, ``class_confidences``, ``material_class`` (single
+        class or ``"Multi_Class"``), and ``review_status="auto_approved"``.
+      - Otherwise -> keeps full scene in staging with AI-suggested
+        ``present_classes`` so visitors can confirm/fix in Community Verify.
     """
     pending_csv = pending_dir / "metadata.csv"
     pending_df = _discover_untracked_raw_scenes(pending_dir, load_df(pending_csv, METADATA_COLUMNS))
@@ -335,12 +451,12 @@ def ingest_pending_directory(
 
     rejected_blur: list[str] = []
     rejected_duplicate: list[str] = []
+    rejected_no_waste: list[str] = []
     skipped_spam: list[str] = []
     borderline_items: list[str] = []
 
     for _, raw_series in pending_df.iterrows():
         row = {col: str(raw_series.get(col, "")) for col in METADATA_COLUMNS}
-        image_id = row["image_id"] or Path(row["file_name"]).stem
         img_path = _resolve_pending_path(row, pending_dir)
 
         if img_path is None or not img_path.exists():
@@ -352,16 +468,18 @@ def ingest_pending_directory(
             source = "community_upload"
         row["source"] = source
 
+        safe_name = Path(row["file_name"]).name
+
         # Skip items hidden by community spam flags (>= 2)
         if _safe_int(row.get("spam_flags", 0)) >= 2:
-            skipped_spam.append(row["file_name"])
+            skipped_spam.append(safe_name)
             remaining_pending_rows.append(row)
             continue
 
         # Gate 1: Blur check via OpenCV Laplacian variance
         sharpness = compute_laplacian_sharpness(img_path)
         if sharpness < min_sharpness:
-            rejected_blur.append(row["file_name"])
+            rejected_blur.append(safe_name)
             if not dry_run:
                 img_path.unlink(missing_ok=True)
             continue
@@ -369,7 +487,7 @@ def ingest_pending_directory(
         # Gate 2: Perceptual duplicate check (64-bit dHash)
         dhash = compute_file_dhash(img_path)
         if is_duplicate_dhash(dhash, active_hashes, max_hamming=max_hamming):
-            rejected_duplicate.append(row["file_name"])
+            rejected_duplicate.append(safe_name)
             if not dry_run:
                 img_path.unlink(missing_ok=True)
             continue
@@ -377,112 +495,92 @@ def ingest_pending_directory(
         row["image_dhash"] = dhash
         active_hashes.add(dhash)
 
-        safe_name = Path(row["file_name"]).name
-        is_unlabeled_scene = (
-            row["material_class"].strip() in ("", "Unlabeled")
+        is_raw_community_scene = (
+            source == "community_upload"
             and not row["parent_image_id"].strip()
         )
+        if is_raw_community_scene and not row["scene_type"].strip():
+            row["scene_type"] = "clustered_bin"
+        elif not row["scene_type"].strip():
+            row["scene_type"] = "single_item"
 
-        # Gate 3: Optional waste detector check + confidence routing
-        if detector is not None and is_unlabeled_scene:
+        # Gate 3: Scene-level multi-label tagging for community_upload scenes (NO cropping)
+        if detector is not None and is_raw_community_scene:
             with Image.open(img_path) as raw_im:
                 scene_im = ImageOps.exif_transpose(raw_im).convert("RGB")
-                width, height = scene_im.size
-                detections = detector.detect(scene_im)
+                tag_result = tag_scene_multilabel(scene_im, detector)
 
-                if not detections:
-                    # Borderline: no waste detected — leave in staging for Community Verify
-                    borderline_items.append(safe_name)
-                    remaining_pending_rows.append(row)
-                    continue
+            present = tag_result.present_classes
+            confs = tag_result.class_confidences
 
-                # Clean scene passed blur + dhash + waste presence -> promote scene to raw_images/
-                raw_entry = {col: row.get(col, "") for col in RAW_METADATA_COLUMNS}
-                raw_entry["material_class"] = "Unlabeled"
-                raw_entry["review_status"] = "pending_review"
-                raw_entry["image_dhash"] = dhash
-                new_raw_rows.append(raw_entry)
+            # Waste-presence gate: quarantine/reject if no V1 waste category detected
+            if not present:
+                rejected_no_waste.append(safe_name)
+                row["present_classes"] = "[]"
+                row["class_confidences"] = "{}"
+                row["material_class"] = "Unlabeled"
+                row["review_status"] = "pending_review"
+                row["notes"] = (row.get("notes", "") + " no_waste_detected_quarantined").strip()
+                remaining_pending_rows.append(row)
+                continue
 
-                dst_raw_path = approved_dir / "raw_images" / safe_name
+            row["scene_type"] = "clustered_bin"
+            row["present_classes"] = json.dumps(present)
+            row["class_confidences"] = json.dumps(confs)
+            row["material_class"] = summarize_material_class(present)
+            min_conf = min(confs.values())
+            row["ai_confidence"] = f"{min_conf:.4f}"
+
+            all_meet_threshold = all(score >= auto_approve_conf for score in confs.values())
+            if all_meet_threshold:
+                row["review_status"] = "auto_approved"
+                dst_approved = approved_dir / "images" / safe_name
                 if not dry_run:
-                    dst_raw_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(img_path, dst_raw_path)
-                    promoted_raw_files.append(dst_raw_path)
-
-                # Route each detected item by --auto-approve-conf
-                crop_idx = 0
-                for det in detections:
-                    clamped = clamp_and_pad_bbox(det.bbox, width, height, padding_ratio=padding_ratio)
-                    if (clamped[2] - clamped[0]) < min_box_px or (clamped[3] - clamped[1]) < min_box_px:
-                        continue
-
-                    crop_idx += 1
-                    crop_id = f"{image_id}_auto{crop_idx:02d}_{uuid.uuid4().hex[:6]}"
-                    crop_name = f"{crop_id}.jpg"
-                    mat_class = det.material_class if det.material_class in V1_CLASSES else "Other"
-                    conf = max(0.0, min(1.0, float(det.confidence)))
-
-                    crop_row: dict[str, str] = {
-                        "image_id": crop_id,
-                        "file_name": crop_name,
-                        "source": source,
-                        "material_class": mat_class,
-                        "animal_visit": row.get("animal_visit", "False") or "False",
-                        "mass_min_g": "",
-                        "mass_max_g": "",
-                        "mass_estimation_method": "none",
-                        "location": row.get("location", "Gaborone") or "Gaborone",
-                        "timestamp": row.get("timestamp", "") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "cc_by_4_consent": row.get("cc_by_4_consent", "True") or "True",
-                        "review_status": "auto_approved" if conf >= auto_approve_conf else "pending_review",
-                        "exif_stripped": "True",
-                        "max_dimension_px": row.get("max_dimension_px", "1280") or "1280",
-                        "parent_image_id": image_id,
-                        "item_name": normalize_item_name(det.item_name),
-                        "bbox": json.dumps(clamped),
-                        "ai_confidence": f"{conf:.4f}",
-                        "image_dhash": "",
-                        "verification_votes": "0",
-                        "spam_flags": "0",
-                        "notes": f"auto_ingest conf={conf:.3f}",
-                    }
-
-                    if conf >= auto_approve_conf:
-                        dst_crop = approved_dir / "images" / crop_name
-                        if not dry_run:
-                            longest = save_clean_crop(scene_im, clamped, dst_crop)
-                            crop_row["max_dimension_px"] = str(longest)
-                            crop_row["image_dhash"] = compute_file_dhash(dst_crop)
-                            active_hashes.add(crop_row["image_dhash"])
-                            promoted_approved_files.append(dst_crop)
-                        new_approved_rows.append(crop_row)
-                    else:
-                        dst_pending_crop = pending_dir / "images" / crop_name
-                        if not dry_run:
-                            longest = save_clean_crop(scene_im, clamped, dst_pending_crop)
-                            crop_row["max_dimension_px"] = str(longest)
-                            crop_row["image_dhash"] = compute_file_dhash(dst_pending_crop)
-                        borderline_items.append(crop_name)
-                        remaining_pending_rows.append(crop_row)
-
-            if not dry_run:
-                img_path.unlink(missing_ok=True)
+                    dst_approved.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(img_path), str(dst_approved))
+                    promoted_approved_files.append(dst_approved)
+                new_approved_rows.append(row)
+            else:
+                # Borderline: save AI-suggested checklist in staging for Community Verify
+                row["review_status"] = "pending_review"
+                borderline_items.append(safe_name)
+                remaining_pending_rows.append(row)
             continue
 
-        # Detector-free routing (or already-cropped/pre-labeled item in staging)
+        # Detector-free routing (or pre-tagged items already in staging)
+        existing_present = parse_present_classes(row.get("present_classes", ""))
+        existing_confs = parse_class_confidences(row.get("class_confidences", ""))
         existing_conf = _safe_float(row.get("ai_confidence", ""))
-        has_v1_label = row["material_class"].strip() in V1_CLASSES
+        has_single_v1 = row["material_class"].strip() in V1_CLASSES
 
-        if has_v1_label and existing_conf is not None and existing_conf >= auto_approve_conf:
+        if existing_present:
+            row["material_class"] = summarize_material_class(existing_present)
+            row["present_classes"] = json.dumps(existing_present)
+            if existing_confs and all(
+                existing_confs.get(c, 0.0) >= auto_approve_conf for c in existing_present
+            ):
+                row["review_status"] = "auto_approved"
+                dst_approved = approved_dir / "images" / safe_name
+                if not dry_run:
+                    dst_approved.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(img_path), str(dst_approved))
+                    promoted_approved_files.append(dst_approved)
+                new_approved_rows.append(row)
+            else:
+                borderline_items.append(safe_name)
+                remaining_pending_rows.append(row)
+        elif has_single_v1 and existing_conf is not None and existing_conf >= auto_approve_conf:
             row["review_status"] = "auto_approved"
+            row["present_classes"] = json.dumps([row["material_class"].strip()])
+            row["class_confidences"] = json.dumps({row["material_class"].strip(): round(existing_conf, 4)})
             dst_approved = approved_dir / "images" / safe_name
             if not dry_run:
                 dst_approved.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(img_path), str(dst_approved))
                 promoted_approved_files.append(dst_approved)
             new_approved_rows.append(row)
-        elif is_unlabeled_scene:
-            # Clean raw scene passes blur + dhash -> promote to raw_images/
+        elif row["material_class"].strip() in ("", "Unlabeled") and not row["parent_image_id"].strip():
+            # Clean raw scene without detector -> promote to raw_images/
             raw_entry = {col: row.get(col, "") for col in RAW_METADATA_COLUMNS}
             raw_entry["material_class"] = "Unlabeled"
             raw_entry["review_status"] = "pending_review"
@@ -494,7 +592,6 @@ def ingest_pending_directory(
                 promoted_raw_files.append(dst_raw)
             new_raw_rows.append(raw_entry)
         else:
-            # Borderline labeled item (< auto_approve_conf or no confidence) stays for Community Verify
             borderline_items.append(safe_name)
             remaining_pending_rows.append(row)
 
@@ -525,6 +622,7 @@ def ingest_pending_directory(
         "processed_total": len(pending_df),
         "rejected_blur": rejected_blur,
         "rejected_duplicate": rejected_duplicate,
+        "rejected_no_waste": rejected_no_waste,
         "skipped_spam": skipped_spam,
         "promoted_raw_count": len(new_raw_rows),
         "auto_approved_count": len(new_approved_rows),
@@ -563,7 +661,7 @@ def run_remote_ingest(
     auto_approve_conf: float = 0.85,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Pull pending uploads from HF_STAGING_REPO, run gates, and publish to HF_DATASET_REPO."""
+    """Pull pending uploads from HF_STAGING_REPO, run multi-label gates, and publish."""
     missing = []
     if not is_configured(hf_token):
         missing.append("HF_TOKEN")
@@ -620,7 +718,6 @@ def run_remote_ingest(
         )
 
         if not dry_run:
-            # 1. Push clean promoted scenes to raw_images/
             if summary["promoted_raw_count"] > 0:
                 api.upload_folder(
                     folder_path=str(approved_local / "raw_images"),
@@ -631,7 +728,6 @@ def run_remote_ingest(
                     commit_message=f"auto_ingest: add {summary['promoted_raw_count']} raw scene(s)",
                 )
 
-            # 2. Push high-confidence auto_approved items to data/images/ + metadata.csv
             if summary["auto_approved_count"] > 0:
                 for img_file in summary["promoted_approved_files"]:
                     api.upload_file(
@@ -639,7 +735,7 @@ def run_remote_ingest(
                         path_in_repo=f"data/images/{img_file.name}",
                         repo_id=hf_dataset_repo,
                         repo_type="dataset",
-                        commit_message=f"auto_ingest: auto-approve {img_file.name}",
+                        commit_message=f"auto_ingest: auto-approve multi-label scene {img_file.name}",
                     )
                 api.upload_file(
                     path_or_fileobj=str(approved_local / "metadata.csv"),
@@ -651,14 +747,13 @@ def run_remote_ingest(
                     ),
                 )
 
-            # 3. Sync updated pending_review/metadata.csv (borderline items) back to private staging
             if (pending_dir / "metadata.csv").exists():
                 api.upload_file(
                     path_or_fileobj=str(pending_dir / "metadata.csv"),
                     path_in_repo="pending_review/metadata.csv",
                     repo_id=hf_staging_repo,
                     repo_type="dataset",
-                    commit_message="auto_ingest: update pending_review/metadata.csv after quality gates",
+                    commit_message="auto_ingest: update pending_review/metadata.csv with multi-label suggestions",
                 )
 
         summary["skipped_missing_secrets"] = False
@@ -667,7 +762,7 @@ def run_remote_ingest(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Autonomous quality-gated ingestion pipeline for Botswana Waste Dataset."
+        description="Autonomous multi-label scene tagging & quality-gated ingestion pipeline."
     )
     parser.add_argument(
         "--local-dir",
@@ -685,7 +780,7 @@ def parse_args() -> argparse.Namespace:
         "--detector",
         choices=("none", "dry_run", "yolo_world", "hf_zero_shot"),
         default="none",
-        help="Optional waste detection backend (default: none).",
+        help="Scene-level multi-label detector backend (default: none).",
     )
     parser.add_argument(
         "--model",
@@ -709,7 +804,7 @@ def parse_args() -> argparse.Namespace:
         "--auto-approve-conf",
         type=float,
         default=0.85,
-        help="Minimum AI confidence required for review_status='auto_approved' (default: 0.85).",
+        help="Minimum confidence required across all detected classes for auto_approved (default: 0.85).",
     )
     parser.add_argument(
         "--dry-run",
@@ -742,7 +837,8 @@ def main() -> int:
             f"auto_approved={summary['auto_approved_count']} | "
             f"borderline={summary['borderline_count']} | "
             f"blur_rejected={len(summary['rejected_blur'])} | "
-            f"dup_rejected={len(summary['rejected_duplicate'])}"
+            f"dup_rejected={len(summary['rejected_duplicate'])} | "
+            f"no_waste_quarantined={len(summary['rejected_no_waste'])}"
         )
         return 0
 
@@ -777,7 +873,8 @@ def main() -> int:
         f"auto_approved={result['auto_approved_count']} | "
         f"borderline={result['borderline_count']} | "
         f"blur_rejected={len(result['rejected_blur'])} | "
-        f"dup_rejected={len(result['rejected_duplicate'])}"
+        f"dup_rejected={len(result['rejected_duplicate'])} | "
+        f"no_waste_quarantined={len(result['rejected_no_waste'])}"
     )
     return 0
 

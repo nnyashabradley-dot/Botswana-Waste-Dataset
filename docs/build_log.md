@@ -41,6 +41,13 @@ Chronological log of software pipeline, dataset architecture, CAD, and hardware 
   - Generated 6 compressed, EXIF-free documentation thumbnails (`<= 480px`, `18–31 KB` each) in `data/sample_images/` and added a 3-column sample gallery to the root [`README.md`](../README.md).
 - **Handoff Status:** The autonomous Streamlit web portal, private `HF_STAGING_REPO` cloud staging workflow, nightly GitHub Actions ingestion pipeline, and live Hugging Face dataset card are all complete, verified (`22/22` pytest tests passing), and live.
 
+## 2026-12-17 — Scene-Level Multi-Label Upgrade (Clustered Bin Checklist Mode)
+
+- **Schema Upgrade:** Extended [`data/metadata_schema.json`](../data/metadata_schema.json) (backward-compatible) with `scene_type` (`clustered_bin` | `single_item`), `present_classes` (V1 multi-label array), `class_confidences` (per-class 0–1 score map), and `material_class="Multi_Class"`.
+- **No-Crop Multi-Label Ingestion:** Upgraded [`pipeline/auto_ingest.py`](../pipeline/auto_ingest.py) and [`.github/workflows/auto_ingest.yml`](../.github/workflows/auto_ingest.yml) (`timeout-minutes: 15`, CPU-safe default) to tag `community_upload` scenes across all visible V1 classes without cropping, enforcing blur, perceptual `dhash`, and non-empty waste-presence gates while auto-promoting high-confidence scenes (`review_status="auto_approved"`) and routing borderline checklists to Community Verify. Kept all `bin_in_situ` single-item pipelines untouched.
+- **Multi-Label Checklist Web App:** Upgraded [`web_app/app.py`](../web_app/app.py) so **Community Verify** renders pre-ticked 7-class checkboxes with **Confirm Checklist** (3 matching confirmations auto-promote as `community_verified`) and **Flag Spam** (2+ flags hide item), **Admin Review** supports editing the multi-label checklist before approving, and **Dataset Stats** explodes `present_classes` across multi-label rows.
+- **Live HF Dataset Card Sync:** Updated [`pipeline/build_hf_dataset_card.py`](../pipeline/build_hf_dataset_card.py), regenerated [`docs/HF_DATASET_CARD.md`](HF_DATASET_CARD.md) documenting `clustered_bin` multi-label metadata alongside `bin_in_situ` single-item records, and published the updated card as `README.md` to `Nyasha7ngorima/Botswana-Waste-Dataset`.
+
 ### Completed & Upcoming Milestones
 
 - [x] **Web Portal (`web_app/`):** Effortless multi-photo upload, EXIF scrubbing, private cloud staging (`HF_STAGING_REPO`), public **Community Verify** (3-vote promotion / 2-flag spam hiding), admin review (`raw_images/` + labeled approval), and dataset stats dashboard.

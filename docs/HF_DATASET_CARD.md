@@ -46,16 +46,16 @@ The dataset uses 7 practical local waste classes plus an `animal_visit` flag (av
 | `Other` | Multi-layer foil chips packets, styrofoam containers, textiles, unidentifiable items |
 | `animal_visit` *(boolean flag)* | Flags captures triggered by or containing animals (birds, rodents, dogs, monkeys) |
 
-## 3. Dataset Structure & Strict Source Separation
+## 3. Dataset Structure, Scene Types & Strict Source Separation
 
-Every dataset record carries a mandatory `source` field enforcing strict provenance separation:
+Every dataset record carries a mandatory `source` field enforcing strict provenance separation, paired with `scene_type` and multi-label `present_classes` support:
 
-1. **`bin_in_situ`**: Motion-triggered burst captures (sharpest frame via Laplacian variance) taken inside the calibrated 45° mirror bin chamber.
-2. **`community_upload`**: Publicly contributed waste photos submitted via the Streamlit web portal.
+1. **`bin_in_situ` (`scene_type="single_item"`):** Motion-triggered burst captures (sharpest frame via Laplacian variance) taken inside the calibrated 45° mirror bin chamber for single-item classification, mass-range estimation, and the held-out in-situ benchmark.
+2. **`community_upload` (`scene_type="clustered_bin"`):** Publicly contributed waste photos submitted via the Streamlit web portal. Messy multi-item bin photos are tagged at the **scene level** using a multi-label V1 checklist (`present_classes` + per-class `class_confidences`) without fragile cropping; scenes with multiple visible waste categories record `material_class="Multi_Class"` alongside the full `present_classes` array.
 
 **Repository layout on Hugging Face:**
-- `data/images/` + root `metadata.csv`: Admin-approved, V1-labeled dataset records.
-- `raw_images/` + `raw_images/metadata.csv`: Admin-reviewed, EXIF-scrubbed raw multi-item scenes (`material_class="Unlabeled"`) preserved separately for future cropping and open-vocabulary labeling without contaminating the clean labeled benchmark.
+- `data/images/` + root `metadata.csv`: Promoted dataset records (`approved`, `auto_approved`, or `community_verified`), supporting both single-item `bin_in_situ` images and multi-label `clustered_bin` scenes.
+- `raw_images/` + `raw_images/metadata.csv`: Reviewed, EXIF-scrubbed unlabeled scenes (`material_class="Unlabeled"`) stored separately from the labeled dataset.
 
 **Hard benchmark & modeling rules:**
 - `community_upload` images are **never** mixed into the 45° mirror mass-estimation pipeline.
@@ -68,7 +68,7 @@ Every dataset record carries a mandatory `source` field enforcing strict provena
 | `image_id` | `string` | Yes | Unique identifier for the dataset record (e.g., UUID or site-prefixed capture ID). |
 | `file_name` | `string` | Yes | Relative filename of the scrubbed, resized (<=1280px) image stored in staging or the Hugging Face dataset repository. |
 | `source` | `string` | Yes | Origin of the image. 'bin_in_situ' = captured inside the 45-degree mirror bin chamber; 'community_upload' = submitted via web_app/. Never mix community_upload into the mirror mass-estimation pipeline or held-out in-situ benchmark test set. |
-| `material_class` | `string` | Yes | Primary V1 local waste material class. 'Unlabeled' is permitted only while review_status is 'pending_review' and must be resolved to a V1 class before approval. |
+| `material_class` | `string` | Yes | Primary V1 local waste material class, 'Multi_Class' for clustered bin scenes with multiple waste categories, or 'Unlabeled' (permitted only while review_status is 'pending_review'). |
 | `animal_visit` | `boolean` | Yes | True if an animal (e.g., bird, rodent, dog, monkey) is present or triggered the capture. |
 | `mass_min_g` | `number | null` | Yes | Lower bound of the estimated item mass in grams. Mass must always be reported as a range (mass_min_g, mass_max_g), never a single exact number. |
 | `mass_max_g` | `number | null` | Yes | Upper bound of the estimated item mass in grams (must be >= mass_min_g when both are non-null). |
@@ -86,6 +86,9 @@ Every dataset record carries a mandatory `source` field enforcing strict provena
 | `image_dhash` | `string | null` | No | Optional 64-bit perceptual difference hash (hex) used for duplicate detection. |
 | `verification_votes` | `integer | null` | No | Optional count of confirming community verification votes. |
 | `spam_flags` | `integer | null` | No | Optional count of community spam/invalid flags. |
+| `scene_type` | `string | null` | No | Optional scene classification: 'clustered_bin' for multi-item community photos or 'single_item' for isolated bin_in_situ/cropped items. |
+| `present_classes` | `array | null` | No | Optional multi-label checklist of all V1 waste categories visible in the photo. |
+| `class_confidences` | `object | null` | No | Optional mapping of detected V1 waste class name to highest AI confidence score (0.0 to 1.0). |
 | `notes` | `string | null` | No | Optional free-text notes from the annotator or reviewer (e.g., local brand/packaging type, occlusion, contamination). |
 
 ## 5. Range-Based Mass Estimation Policy

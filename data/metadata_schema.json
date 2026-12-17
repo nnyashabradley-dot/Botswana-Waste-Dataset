@@ -46,9 +46,10 @@
         "Glass",
         "Organic",
         "Other",
+        "Multi_Class",
         "Unlabeled"
       ],
-      "description": "Primary V1 local waste material class. 'Unlabeled' is permitted only while review_status is 'pending_review' and must be resolved to a V1 class before approval."
+      "description": "Primary V1 local waste material class, 'Multi_Class' for clustered bin scenes with multiple waste categories, or 'Unlabeled' (permitted only while review_status is 'pending_review')."
     },
     "animal_visit": {
       "type": "boolean",
@@ -187,6 +188,83 @@
       "default": 0,
       "description": "Optional count of community spam/invalid flags."
     },
+    "scene_type": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "clustered_bin",
+        "single_item",
+        null
+      ],
+      "description": "Optional scene classification: 'clustered_bin' for multi-item community photos or 'single_item' for isolated bin_in_situ/cropped items."
+    },
+    "present_classes": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "PET",
+          "HDPE",
+          "Metal",
+          "Paper_Cardboard",
+          "Glass",
+          "Organic",
+          "Other"
+        ]
+      },
+      "description": "Optional multi-label checklist of all V1 waste categories visible in the photo."
+    },
+    "class_confidences": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "PET": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "HDPE": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "Metal": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "Paper_Cardboard": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "Glass": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "Organic": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "Other": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "description": "Optional mapping of detected V1 waste class name to highest AI confidence score (0.0 to 1.0)."
+    },
     "notes": {
       "type": [
         "string",
@@ -270,7 +348,8 @@
               "Paper_Cardboard",
               "Glass",
               "Organic",
-              "Other"
+              "Other",
+              "Multi_Class"
             ]
           }
         }

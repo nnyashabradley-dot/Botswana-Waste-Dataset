@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import io
+import json
 import os
 import shutil
 import uuid
@@ -50,6 +51,9 @@ RAW_METADATA_COLUMNS = [
     "exif_stripped",
     "max_dimension_px",
     "image_dhash",
+    "scene_type",
+    "present_classes",
+    "class_confidences",
     "notes",
 ]
 
@@ -59,6 +63,7 @@ COMMUNITY_VERIFY_THRESHOLD = 3
 SPAM_HIDE_THRESHOLD = 2
 
 UNLABELED_CLASS = "Unlabeled"
+MULTI_CLASS_LABEL = "Multi_Class"
 V1_CLASSES = [
     "PET",
     "HDPE",
@@ -68,7 +73,7 @@ V1_CLASSES = [
     "Organic",
     "Other",
 ]
-PENDING_CLASS_OPTIONS = [UNLABELED_CLASS, *V1_CLASSES]
+PENDING_CLASS_OPTIONS = [UNLABELED_CLASS, *V1_CLASSES, MULTI_CLASS_LABEL]
 
 ALLOWED_SOURCES = ["bin_in_situ", "community_upload"]
 
@@ -95,6 +100,9 @@ METADATA_COLUMNS = [
     "image_dhash",
     "verification_votes",
     "spam_flags",
+    "scene_type",
+    "present_classes",
+    "class_confidences",
     "notes",
 ]
 
@@ -280,6 +288,9 @@ def save_pending_scene(
         "image_dhash": "",
         "verification_votes": "0",
         "spam_flags": "0",
+        "scene_type": "clustered_bin",
+        "present_classes": "",
+        "class_confidences": "",
         "notes": "",
     }
 
@@ -380,17 +391,32 @@ def approve_pending_item(
     updated_material_class: str,
     updated_animal_visit: bool = False,
     updated_item_name: str | None = None,
+    updated_present_classes: list[str] | None = None,
+    updated_scene_type: str | None = None,
     pending_dir: Path = PENDING_DIR,
     approved_dir: Path = APPROVED_DIR,
     hf_token: str = "",
     hf_repo: str = "",
 ) -> tuple[bool, str]:
-    """Move a reviewed scene or AI crop from pending_review/ to approved/ and optionally sync to HF."""
-    if updated_material_class == UNLABELED_CLASS or updated_material_class not in V1_CLASSES:
+    """Move a reviewed scene or item from pending_review/ to approved/ and optionally sync to HF."""
+    normalized_classes = normalize_present_classes(updated_present_classes)
+    if normalized_classes:
+        effective_material_class = summarize_material_class(normalized_classes)
+    else:
+        effective_material_class = updated_material_class
+        if effective_material_class in V1_CLASSES:
+            normalized_classes = [effective_material_class]
+
+    valid_approved_classes = set(V1_CLASSES) | {MULTI_CLASS_LABEL}
+    if (
+        effective_material_class == UNLABELED_CLASS
+        or effective_material_class not in valid_approved_classes
+        or (effective_material_class == MULTI_CLASS_LABEL and len(normalized_classes) < 2)
+    ):
         return (
             False,
             "Cannot approve an item while material_class is 'Unlabeled'. "
-            "Please select a V1 waste material class first.",
+            "Please select at least one V1 waste material class first.",
         )
 
     pending_csv = pending_dir / "metadata.csv"
@@ -415,7 +441,12 @@ def approve_pending_item(
 
     shutil.move(str(src_img), str(dst_img))
 
-    row["material_class"] = updated_material_class
+    row["material_class"] = effective_material_class
+    row["present_classes"] = json.dumps(normalized_classes)
+    if updated_scene_type in ("clustered_bin", "single_item"):
+        row["scene_type"] = updated_scene_type
+    elif not str(row.get("scene_type", "")).strip():
+        row["scene_type"] = "clustered_bin" if (len(normalized_classes) > 1 or not is_ai_crop_row(row)) else "single_item"
     row["animal_visit"] = str(bool(updated_animal_visit))
     if updated_item_name is not None:
         row["item_name"] = updated_item_name.strip()
@@ -640,6 +671,92 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def normalize_present_classes(classes: list[str] | set[str] | None) -> list[str]:
+    """Return deduplicated V1 classes in canonical V1_CLASSES order."""
+    if not classes:
+        return []
+    valid = {str(c).strip() for c in classes if str(c).strip() in V1_CLASSES}
+    return [c for c in V1_CLASSES if c in valid]
+
+
+def summarize_material_class(present_classes: list[str]) -> str:
+    """Return 'Unlabeled', single V1 class, or 'Multi_Class' for multi-label rows."""
+    ordered = normalize_present_classes(present_classes)
+    if not ordered:
+        return UNLABELED_CLASS
+    if len(ordered) == 1:
+        return ordered[0]
+    return MULTI_CLASS_LABEL
+
+
+def parse_present_classes(raw_val: Any, fallback_material_class: str = "") -> list[str]:
+    """Parse present_classes from JSON/comma string or fall back to single material_class."""
+    if isinstance(raw_val, (list, tuple, set)):
+        parsed_list = normalize_present_classes(list(raw_val))
+        if parsed_list:
+            return parsed_list
+    else:
+        text = str(raw_val or "").strip()
+        if text:
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, list):
+                    parsed_list = normalize_present_classes(loaded)
+                    if parsed_list:
+                        return parsed_list
+            except json.JSONDecodeError:
+                parsed_list = normalize_present_classes(
+                    [part.strip() for part in text.split(",") if part.strip()]
+                )
+                if parsed_list:
+                    return parsed_list
+    if fallback_material_class in V1_CLASSES:
+        return [fallback_material_class]
+    return []
+
+
+def parse_class_confidences(raw_val: Any) -> dict[str, float]:
+    """Parse per-class AI confidences dict from JSON string or dict."""
+    if raw_val is None:
+        return {}
+    data = raw_val
+    if not isinstance(data, dict):
+        text = str(raw_val).strip()
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    cleaned: dict[str, float] = {}
+    for k, v in data.items():
+        if k in V1_CLASSES:
+            try:
+                cleaned[k] = round(max(0.0, min(1.0, float(v))), 4)
+            except (TypeError, ValueError):
+                continue
+    return cleaned
+
+
+def compute_category_counts(approved_df: pd.DataFrame) -> pd.Series:
+    """Count all tagged V1 waste categories, exploding multi-label present_classes rows."""
+    counts: dict[str, int] = {cls: 0 for cls in V1_CLASSES}
+    if approved_df.empty:
+        return pd.Series(counts, dtype=int)
+
+    for _, r in approved_df.iterrows():
+        classes = parse_present_classes(
+            r.get("present_classes", ""),
+            fallback_material_class=str(r.get("material_class", "")).strip(),
+        )
+        for cls in classes:
+            if cls in counts:
+                counts[cls] += 1
+    return pd.Series(counts, dtype=int)
+
+
 def get_community_verifiable_df(
     pending_df: pd.DataFrame,
     excluded_ids: set[str] | None = None,
@@ -658,33 +775,120 @@ def get_community_verifiable_df(
     if eligible.empty:
         return eligible.reset_index(drop=True)
 
-    # Prioritize items that already have an AI-suggested V1 label
-    has_v1_label = eligible["material_class"].isin(V1_CLASSES)
-    eligible = eligible.assign(_has_label=has_v1_label).sort_values(
+    # Prioritize items that already have AI-suggested present_classes or a V1 label
+    has_label = eligible.apply(
+        lambda r: bool(
+            parse_present_classes(
+                r.get("present_classes", ""),
+                fallback_material_class=str(r.get("material_class", "")).strip(),
+            )
+        ),
+        axis=1,
+    )
+    eligible = eligible.assign(_has_label=has_label).sort_values(
         by="_has_label", ascending=False, kind="stable"
     ).drop(columns=["_has_label"])
     return eligible.reset_index(drop=True)
+
+
+def _promote_community_verified_row(
+    row: dict[str, Any],
+    idx: int,
+    pending_df: pd.DataFrame,
+    pending_dir: Path,
+    approved_dir: Path,
+    hf_token: str,
+    hf_repo: str,
+    api: HfApi | None,
+) -> dict[str, Any]:
+    """Promote a 3-vote verified item from pending_review/ to approved/ and optional HF sync."""
+    pending_csv = pending_dir / "metadata.csv"
+    approved_csv = approved_dir / "metadata.csv"
+    safe_name = safe_image_name(row["file_name"])
+    src_img = resolve_pending_image_path(row, pending_dir=pending_dir)
+    if src_img is None or not src_img.exists():
+        return {
+            "ok": False,
+            "promoted": False,
+            "hidden_spam": False,
+            "message": f"Pending image file '{safe_name}' is missing on disk.",
+        }
+
+    dst_images_dir = approved_dir / "images"
+    dst_images_dir.mkdir(parents=True, exist_ok=True)
+    dst_img = dst_images_dir / safe_name
+    shutil.move(str(src_img), str(dst_img))
+
+    row["review_status"] = "community_verified"
+    append_metadata_row(row, approved_csv)
+    remaining_df = pending_df.drop(index=idx).reset_index(drop=True)
+    save_metadata_df(remaining_df, pending_csv)
+
+    can_upload = api is not None or (
+        is_configured_secret(hf_token) and is_configured_secret(hf_repo)
+    )
+    hf_note = ""
+    if can_upload:
+        try:
+            hf_api = api or HfApi(token=hf_token)
+            hf_api.upload_file(
+                path_or_fileobj=str(dst_img),
+                path_in_repo=f"data/images/{safe_name}",
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=f"Community verified image {safe_name}",
+            )
+            hf_api.upload_file(
+                path_or_fileobj=str(approved_csv),
+                path_in_repo="metadata.csv",
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=f"Update metadata.csv with community_verified {row['image_id']}",
+            )
+            hf_note = f" Synced to `{hf_repo}`."
+        except Exception as exc:
+            hf_note = f" (Saved locally; HF sync failed: {type(exc).__name__}.)"
+
+    votes = _safe_int(row.get("verification_votes", COMMUNITY_VERIFY_THRESHOLD))
+    spam = _safe_int(row.get("spam_flags", 0))
+    label_summary = row.get("material_class", "")
+    return {
+        "ok": True,
+        "promoted": True,
+        "hidden_spam": False,
+        "verification_votes": votes,
+        "spam_flags": spam,
+        "review_status": "community_verified",
+        "material_class": label_summary,
+        "present_classes": parse_present_classes(row.get("present_classes", ""), label_summary),
+        "message": (
+            f"Reached {votes}/{COMMUNITY_VERIFY_THRESHOLD} matching confirmations! "
+            f"Promoted `{safe_name}` as `community_verified` (`{label_summary}`).{hf_note}"
+        ),
+    }
 
 
 def cast_community_vote(
     image_id: str,
     action: str,
     suggested_class: str | None = None,
+    selected_classes: list[str] | None = None,
     pending_dir: Path = PENDING_DIR,
     approved_dir: Path = APPROVED_DIR,
     hf_token: str = "",
     hf_repo: str = "",
     api: HfApi | None = None,
 ) -> dict[str, Any]:
-    """Apply a community verification vote ('confirm', 'suggest', or 'spam').
+    """Apply a community verification vote ('confirm_checklist', 'confirm', 'suggest', or 'spam').
 
-    - Confirm: increments verification_votes; promotes with review_status='community_verified'
-      once verification_votes reaches 3.
-    - Suggest: sets material_class to a V1 class and resets verification_votes to 1.
-    - Spam: increments spam_flags; items with >= 2 flags are hidden from Community Verify.
+    - confirm_checklist: compares normalized selected_classes against current present_classes;
+      matching checklist increments verification_votes and auto-promotes with
+      review_status='community_verified' at 3 matching confirmations. Adjusted checklist updates
+      present_classes and resets verification_votes to 1.
+    - confirm / suggest: backward-compatible single-class vote actions.
+    - spam: increments spam_flags; items with >= 2 flags are hidden from Community Verify.
     """
     pending_csv = pending_dir / "metadata.csv"
-    approved_csv = approved_dir / "metadata.csv"
     pending_df = load_metadata_df(pending_csv)
     matches = pending_df.index[pending_df["image_id"] == image_id].tolist()
     if not matches:
@@ -695,6 +899,10 @@ def cast_community_vote(
     votes = _safe_int(row.get("verification_votes", 0))
     spam = _safe_int(row.get("spam_flags", 0))
     current_class = str(row.get("material_class", "")).strip()
+    existing_classes = parse_present_classes(
+        row.get("present_classes", ""),
+        fallback_material_class=current_class,
+    )
 
     if action == "spam":
         spam += 1
@@ -715,6 +923,74 @@ def cast_community_vote(
             "message": msg,
         }
 
+    if action == "confirm_checklist":
+        chosen = normalize_present_classes(selected_classes)
+        if not chosen:
+            return {
+                "ok": False,
+                "promoted": False,
+                "hidden_spam": False,
+                "message": "Tick at least one V1 waste category before confirming the checklist.",
+            }
+        summary_cls = summarize_material_class(chosen)
+        row["present_classes"] = json.dumps(chosen)
+        row["material_class"] = summary_cls
+        if not str(row.get("scene_type", "")).strip():
+            row["scene_type"] = "clustered_bin" if (len(chosen) > 1 or not is_ai_crop_row(row)) else "single_item"
+
+        if chosen == existing_classes and existing_classes:
+            votes += 1
+            row["verification_votes"] = str(votes)
+            if votes >= COMMUNITY_VERIFY_THRESHOLD:
+                return _promote_community_verified_row(
+                    row=row,
+                    idx=idx,
+                    pending_df=pending_df,
+                    pending_dir=pending_dir,
+                    approved_dir=approved_dir,
+                    hf_token=hf_token,
+                    hf_repo=hf_repo,
+                    api=api,
+                )
+            pending_df.loc[idx, "present_classes"] = row["present_classes"]
+            pending_df.loc[idx, "material_class"] = summary_cls
+            pending_df.loc[idx, "scene_type"] = row["scene_type"]
+            pending_df.loc[idx, "verification_votes"] = str(votes)
+            save_metadata_df(pending_df, pending_csv)
+            return {
+                "ok": True,
+                "promoted": False,
+                "hidden_spam": False,
+                "verification_votes": votes,
+                "spam_flags": spam,
+                "material_class": summary_cls,
+                "present_classes": chosen,
+                "message": (
+                    f"Confirmed checklist `{', '.join(chosen)}` "
+                    f"({votes}/{COMMUNITY_VERIFY_THRESHOLD} matching votes)."
+                ),
+            }
+
+        # Checklist was adjusted or set for the first time -> record as vote 1/3
+        pending_df.loc[idx, "present_classes"] = row["present_classes"]
+        pending_df.loc[idx, "material_class"] = summary_cls
+        pending_df.loc[idx, "scene_type"] = row["scene_type"]
+        pending_df.loc[idx, "verification_votes"] = "1"
+        save_metadata_df(pending_df, pending_csv)
+        return {
+            "ok": True,
+            "promoted": False,
+            "hidden_spam": False,
+            "verification_votes": 1,
+            "spam_flags": spam,
+            "material_class": summary_cls,
+            "present_classes": chosen,
+            "message": (
+                f"Saved updated checklist `{', '.join(chosen)}` "
+                f"(1/{COMMUNITY_VERIFY_THRESHOLD} votes)."
+            ),
+        }
+
     if action == "suggest":
         if not suggested_class or suggested_class not in V1_CLASSES:
             return {
@@ -724,6 +1000,7 @@ def cast_community_vote(
                 "message": "Please pick a valid V1 material class when suggesting a label.",
             }
         pending_df.loc[idx, "material_class"] = suggested_class
+        pending_df.loc[idx, "present_classes"] = json.dumps([suggested_class])
         pending_df.loc[idx, "verification_votes"] = "1"
         save_metadata_df(pending_df, pending_csv)
         return {
@@ -731,82 +1008,40 @@ def cast_community_vote(
             "promoted": False,
             "hidden_spam": False,
             "material_class": suggested_class,
+            "present_classes": [suggested_class],
             "verification_votes": 1,
             "spam_flags": spam,
             "message": f"Updated label to `{suggested_class}` (1/{COMMUNITY_VERIFY_THRESHOLD} votes).",
         }
 
     if action == "confirm":
-        if current_class not in V1_CLASSES:
+        if not existing_classes:
             return {
                 "ok": False,
                 "promoted": False,
                 "hidden_spam": False,
-                "message": "Item is currently `Unlabeled` — use 'Suggest Different Class' to assign a V1 label first.",
+                "message": "Item is currently `Unlabeled` — select at least one V1 class first.",
             }
         votes += 1
         row["verification_votes"] = str(votes)
+        row["present_classes"] = json.dumps(existing_classes)
+        row["material_class"] = summarize_material_class(existing_classes)
 
         if votes >= COMMUNITY_VERIFY_THRESHOLD:
-            safe_name = safe_image_name(row["file_name"])
-            src_img = resolve_pending_image_path(row, pending_dir=pending_dir)
-            if src_img is None or not src_img.exists():
-                return {
-                    "ok": False,
-                    "promoted": False,
-                    "hidden_spam": False,
-                    "message": f"Pending image file '{safe_name}' is missing on disk.",
-                }
-
-            dst_images_dir = approved_dir / "images"
-            dst_images_dir.mkdir(parents=True, exist_ok=True)
-            dst_img = dst_images_dir / safe_name
-            shutil.move(str(src_img), str(dst_img))
-
-            row["review_status"] = "community_verified"
-            append_metadata_row(row, approved_csv)
-            remaining_df = pending_df.drop(index=idx).reset_index(drop=True)
-            save_metadata_df(remaining_df, pending_csv)
-
-            can_upload = api is not None or (
-                is_configured_secret(hf_token) and is_configured_secret(hf_repo)
+            return _promote_community_verified_row(
+                row=row,
+                idx=idx,
+                pending_df=pending_df,
+                pending_dir=pending_dir,
+                approved_dir=approved_dir,
+                hf_token=hf_token,
+                hf_repo=hf_repo,
+                api=api,
             )
-            hf_note = ""
-            if can_upload:
-                try:
-                    hf_api = api or HfApi(token=hf_token)
-                    hf_api.upload_file(
-                        path_or_fileobj=str(dst_img),
-                        path_in_repo=f"data/images/{safe_name}",
-                        repo_id=hf_repo,
-                        repo_type="dataset",
-                        commit_message=f"Community verified image {safe_name}",
-                    )
-                    hf_api.upload_file(
-                        path_or_fileobj=str(approved_csv),
-                        path_in_repo="metadata.csv",
-                        repo_id=hf_repo,
-                        repo_type="dataset",
-                        commit_message=f"Update metadata.csv with community_verified {image_id}",
-                    )
-                    hf_note = f" Synced to `{hf_repo}`."
-                except Exception as exc:
-                    hf_note = f" (Saved locally; HF sync failed: {type(exc).__name__}.)"
-
-            return {
-                "ok": True,
-                "promoted": True,
-                "hidden_spam": False,
-                "verification_votes": votes,
-                "spam_flags": spam,
-                "review_status": "community_verified",
-                "message": (
-                    f"Reached {votes}/{COMMUNITY_VERIFY_THRESHOLD} confirmations! "
-                    f"Promoted `{safe_name}` as `community_verified` (`{current_class}`).{hf_note}"
-                ),
-            }
 
         pending_df.loc[idx, "verification_votes"] = str(votes)
+        pending_df.loc[idx, "present_classes"] = row["present_classes"]
+        pending_df.loc[idx, "material_class"] = row["material_class"]
         save_metadata_df(pending_df, pending_csv)
         return {
             "ok": True,
@@ -814,7 +1049,9 @@ def cast_community_vote(
             "hidden_spam": False,
             "verification_votes": votes,
             "spam_flags": spam,
-            "message": f"Confirmed `{current_class}` ({votes}/{COMMUNITY_VERIFY_THRESHOLD} votes).",
+            "material_class": row["material_class"],
+            "present_classes": existing_classes,
+            "message": f"Confirmed `{row['material_class']}` ({votes}/{COMMUNITY_VERIFY_THRESHOLD} votes).",
         }
 
     return {"ok": False, "promoted": False, "hidden_spam": False, "message": f"Unknown action: {action!r}"}
@@ -927,12 +1164,12 @@ def render_contribute_tab() -> None:
 
 
 def render_community_verify_tab() -> None:
-    """Render public Community Verify tab (no password required)."""
-    st.subheader("Community Verify")
+    """Render public Community Verify multi-label checklist tab (no password required)."""
+    st.subheader("Community Verify (Multi-Label Checklist)")
     st.caption(
-        "Help verify AI-suggested waste labels — no login required. "
-        f"Items reaching **{COMMUNITY_VERIFY_THRESHOLD} confirmations** are automatically promoted "
-        "as `community_verified`; items flagged as spam twice are hidden."
+        "Tick every V1 waste category visible in the bin photo — no login required. "
+        f"Photos reaching **{COMMUNITY_VERIFY_THRESHOLD} matching checklist confirmations** "
+        "automatically promote as `community_verified`; photos flagged as spam twice are hidden."
     )
 
     if "community_voted_ids" not in st.session_state:
@@ -955,8 +1192,8 @@ def render_community_verify_tab() -> None:
 
     if verifiable_df.empty:
         st.info(
-            "You're all caught up! No pending items currently need community verification "
-            "(or you've already voted on all available items in this session)."
+            "You're all caught up! No pending photos currently need community verification "
+            "(or you've already voted on all available photos in this session)."
         )
         return
 
@@ -965,9 +1202,14 @@ def render_community_verify_tab() -> None:
     safe_name = safe_image_name(row["file_name"])
     img_path = resolve_pending_image_path(row, pending_dir=PENDING_DIR)
     current_class = row["material_class"] or UNLABELED_CLASS
+    suggested_classes = parse_present_classes(
+        row.get("present_classes", ""),
+        fallback_material_class=current_class,
+    )
+    class_confs = parse_class_confidences(row.get("class_confidences", ""))
     votes = _safe_int(row.get("verification_votes", 0))
 
-    st.caption(f"Items waiting for verification: **{len(verifiable_df)}** · Showing 1 of {len(verifiable_df)}")
+    st.caption(f"Photos waiting for verification: **{len(verifiable_df)}** · Showing 1 of {len(verifiable_df)}")
 
     img_col, vote_col = st.columns([3, 2])
     with img_col:
@@ -977,37 +1219,35 @@ def render_community_verify_tab() -> None:
             st.error(f"Image file `{safe_name}` was not found in staging.")
 
     with vote_col:
-        st.markdown(f"**Suggested Class:** `{current_class}`")
-        if row["item_name"]:
-            st.markdown(f"**AI Item Name:** `{row['item_name']}`")
-        if row["ai_confidence"]:
-            st.markdown(f"**AI Confidence:** `{format_confidence(row['ai_confidence'])}`")
         st.markdown(f"**Location:** {row['location'] or 'Gaborone'}")
-        st.markdown(f"**Confirmations:** `{votes} / {COMMUNITY_VERIFY_THRESHOLD}`")
+        st.markdown(f"**Matching Confirmations:** `{votes} / {COMMUNITY_VERIFY_THRESHOLD}`")
+        if suggested_classes:
+            st.markdown(f"**AI / Current Checklist:** `{', '.join(suggested_classes)}`")
+        else:
+            st.caption("No AI tags yet — tick all visible waste categories below.")
 
-        can_confirm = current_class in V1_CLASSES
+        st.markdown("**Visible Waste Categories (V1 Checklist):**")
+        checked_classes: list[str] = []
+        for cls in V1_CLASSES:
+            conf_str = f" (AI: {class_confs[cls] * 100:.0f}%)" if cls in class_confs else ""
+            is_checked = st.checkbox(
+                f"{cls}{conf_str}",
+                value=(cls in suggested_classes),
+                key=f"cv_chk_{image_id}_{cls}",
+            )
+            if is_checked:
+                checked_classes.append(cls)
+
         confirm_clicked = st.button(
-            f"Confirm ({current_class})",
+            "Confirm Checklist",
             type="primary",
-            disabled=not can_confirm,
+            disabled=(len(checked_classes) == 0),
             width="stretch",
-            key=f"cv_confirm_{image_id}",
+            key=f"cv_confirm_checklist_{image_id}",
         )
-        if not can_confirm:
-            st.caption("This photo is `Unlabeled` — pick the right V1 class below to label it.")
+        if not checked_classes:
+            st.caption("Tick at least one waste category to confirm.")
 
-        default_suggest_idx = V1_CLASSES.index(current_class) if current_class in V1_CLASSES else 0
-        suggested_class = st.selectbox(
-            "Suggest Different Class",
-            options=V1_CLASSES,
-            index=default_suggest_idx,
-            key=f"cv_suggest_select_{image_id}",
-        )
-        suggest_clicked = st.button(
-            "Suggest Different Class",
-            width="stretch",
-            key=f"cv_suggest_btn_{image_id}",
-        )
         spam_clicked = st.button(
             "Flag Spam",
             width="stretch",
@@ -1020,7 +1260,8 @@ def render_community_verify_tab() -> None:
     if confirm_clicked:
         res = cast_community_vote(
             image_id=image_id,
-            action="confirm",
+            action="confirm_checklist",
+            selected_classes=checked_classes,
             hf_token=hf_token,
             hf_repo=hf_repo,
         )
@@ -1028,20 +1269,6 @@ def render_community_verify_tab() -> None:
             st.session_state["community_voted_ids"].add(image_id)
         st.session_state["community_feedback"] = (
             "success" if res.get("promoted") else ("info" if res["ok"] else "warning"),
-            res["message"],
-        )
-        st.rerun()
-
-    if suggest_clicked:
-        res = cast_community_vote(
-            image_id=image_id,
-            action="suggest",
-            suggested_class=suggested_class,
-        )
-        if res["ok"]:
-            st.session_state["community_voted_ids"].add(image_id)
-        st.session_state["community_feedback"] = (
-            "info" if res["ok"] else "warning",
             res["message"],
         )
         st.rerun()
@@ -1179,23 +1406,35 @@ def render_admin_tab() -> None:
                 st.markdown(f"**BBox:** `{row['bbox']}`")
         else:
             st.caption(
-                "Tip: Run `python pipeline/auto_crop_label.py` to auto-crop multi-item scenes, "
-                "or assign a V1 class below to approve directly."
+                "Tip: Tick all visible V1 waste classes below to approve this clustered scene, "
+                "or send it unlabeled to HF `raw_images/`."
             )
 
-        current_class = (
-            row["material_class"]
-            if row["material_class"] in PENDING_CLASS_OPTIONS
-            else UNLABELED_CLASS
+        existing_present = parse_present_classes(
+            row.get("present_classes", ""),
+            fallback_material_class=str(row.get("material_class", "")).strip(),
         )
-        edited_class = st.selectbox(
-            "Material Class (V1 required to approve)",
-            options=PENDING_CLASS_OPTIONS,
-            index=PENDING_CLASS_OPTIONS.index(current_class),
-            key=f"review_class_{image_id}",
-        )
+        row_class_confs = parse_class_confidences(row.get("class_confidences", ""))
+        spam_count = _safe_int(row.get("spam_flags", 0))
+        if spam_count > 0:
+            st.warning(f"Community spam flags: `{spam_count}`")
+
+        st.markdown("**Visible Waste Categories (Multi-Label Checklist):**")
+        admin_checked_classes: list[str] = []
+        for cls in V1_CLASSES:
+            conf_str = f" (AI: {row_class_confs[cls] * 100:.0f}%)" if cls in row_class_confs else ""
+            if st.checkbox(
+                f"{cls}{conf_str}",
+                value=(cls in existing_present),
+                key=f"admin_chk_{image_id}_{cls}",
+            ):
+                admin_checked_classes.append(cls)
+
+        edited_class = summarize_material_class(admin_checked_classes)
+        st.markdown(f"**Derived `material_class`:** `{edited_class}`")
+
         edited_item_name = st.text_input(
-            "Item Name (AI-suggested / editable)",
+            "Item Name (optional)",
             value=row["item_name"],
             max_chars=120,
             placeholder="e.g., chips_packet, plastic_water_bottle",
@@ -1211,11 +1450,11 @@ def render_admin_tab() -> None:
         is_unlabeled = edited_class == UNLABELED_CLASS
         if is_unlabeled:
             if is_crop:
-                st.warning("Assign a V1 material class before approving (cannot approve `Unlabeled`).")
+                st.warning("Tick at least one V1 material class before approving (cannot approve `Unlabeled`).")
             else:
                 st.info(
                     "Raw scene is `Unlabeled`: send it straight to **HF `raw_images/`** below, "
-                    "or assign a V1 class to approve into the labeled dataset."
+                    "or tick one or more V1 classes above to approve into the labeled dataset."
                 )
 
         upload_raw_clicked = False
@@ -1258,11 +1497,14 @@ def render_admin_tab() -> None:
         st.rerun()
 
     if approve_clicked:
+        scene_type_val = "clustered_bin" if (not is_crop or len(admin_checked_classes) > 1) else "single_item"
         ok, message = approve_pending_item(
             image_id=image_id,
             updated_material_class=edited_class,
             updated_animal_visit=edited_animal,
             updated_item_name=edited_item_name,
+            updated_present_classes=admin_checked_classes,
+            updated_scene_type=scene_type_val,
             hf_token=hf_token,
             hf_repo=hf_repo,
         )
@@ -1306,18 +1548,21 @@ def render_stats_tab() -> None:
         )
         return
 
-    st.caption(f"Animal visit captures flagged in approved dataset: **{animal_count}**")
+    clustered_count = int((approved_df["scene_type"] == "clustered_bin").sum()) if total_approved else 0
+    st.caption(
+        f"Animal visit captures: **{animal_count}** · "
+        f"Clustered multi-label scenes (`clustered_bin`): **{clustered_count}**"
+    )
 
     chart_col1, chart_col2 = st.columns(2)
 
     with chart_col1:
-        st.markdown("#### Approved Images by Material Class")
-        class_counts = approved_df["material_class"].value_counts()
-        all_classes = list(dict.fromkeys(V1_CLASSES + class_counts.index.tolist()))
+        st.markdown("#### Approved Category Tags by Material Class")
+        class_counts = compute_category_counts(approved_df)
         class_df = (
-            class_counts.reindex(all_classes, fill_value=0)
+            class_counts.reindex(V1_CLASSES, fill_value=0)
             .rename_axis("Material Class")
-            .reset_index(name="Images")
+            .reset_index(name="Tagged Occurrences")
             .set_index("Material Class")
         )
         st.bar_chart(class_df)
@@ -1338,9 +1583,10 @@ def render_stats_tab() -> None:
         display_cols = [
             "image_id",
             "source",
+            "scene_type",
             "material_class",
-            "item_name",
-            "animal_visit",
+            "present_classes",
+            "review_status",
             "location",
             "timestamp",
         ]

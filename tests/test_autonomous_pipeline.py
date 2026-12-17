@@ -1,4 +1,4 @@
-"""Tests for autonomous ingestion (auto_ingest.py) and Community Verify workflow."""
+"""Tests for scene-level multi-label autonomous ingestion and Community Verify checklist."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import jsonschema
 import numpy as np
+import pandas as pd
 import pytest
 from PIL import Image
 
@@ -19,6 +20,7 @@ sys.path.insert(0, str(REPO_ROOT / "web_app"))
 
 import app as web_app  # noqa: E402
 from pipeline import auto_crop_label, auto_ingest  # noqa: E402
+from pipeline.auto_crop_label import Detection  # noqa: E402
 
 
 def _load_schema() -> dict:
@@ -30,7 +32,6 @@ def _make_sharp_scene_bytes(seed: int = 1, size: tuple[int, int] = (640, 480)) -
     w, h = size
     rng = np.random.default_rng(seed)
     canvas = np.full((h, w, 3), 220, dtype=np.uint8)
-    # Draw crisp geometric shapes & text unique per seed so dHash is distinct
     for _ in range(12):
         x1 = int(rng.integers(20, w - 120))
         y1 = int(rng.integers(20, h - 120))
@@ -66,16 +67,43 @@ def _make_blurry_scene_bytes(size: tuple[int, int] = (640, 480)) -> bytes:
     return buf.getvalue()
 
 
+class _EmptyDetector:
+    """Mock detector returning zero waste detections (triggers waste-presence gate)."""
+
+    def detect(self, image: Image.Image) -> list[Detection]:
+        return []
+
+
+class _HighConfMultiLabelDetector:
+    """Mock detector returning multiple high-confidence V1 classes on a cluttered scene."""
+
+    def detect(self, image: Image.Image) -> list[Detection]:
+        return [
+            Detection("plastic water bottle", "plastic_water_bottle", "PET", [10, 10, 200, 300], 0.93),
+            Detection("plastic soda bottle", "plastic_soda_bottle", "PET", [40, 50, 220, 310], 0.87),
+            Detection("soda can", "soda_can", "Metal", [250, 80, 400, 260], 0.91),
+        ]
+
+
+class _HighConfSingleClassDetector:
+    """Mock detector returning only one V1 class above threshold."""
+
+    def detect(self, image: Image.Image) -> list[Detection]:
+        return [
+            Detection("glass bottle", "glass_bottle", "Glass", [100, 80, 300, 400], 0.94),
+        ]
+
+
 # ---------------------------------------------------------------------------
-# 1. Schema validation for new statuses & autonomous fields
+# 1. Schema validation for autonomous statuses & multi-label clustered scenes
 # ---------------------------------------------------------------------------
-def test_schema_accepts_autonomous_statuses_and_fields() -> None:
+def test_schema_accepts_autonomous_and_multilabel_fields() -> None:
     schema = _load_schema()
     base = {
         "image_id": "auto_001",
         "file_name": "auto_001.jpg",
         "source": "community_upload",
-        "material_class": "PET",
+        "material_class": "Multi_Class",
         "animal_visit": False,
         "mass_min_g": None,
         "mass_max_g": None,
@@ -89,11 +117,14 @@ def test_schema_accepts_autonomous_statuses_and_fields() -> None:
         "image_dhash": "0123456789abcdef",
         "verification_votes": 3,
         "spam_flags": 0,
+        "scene_type": "clustered_bin",
+        "present_classes": ["PET", "Metal", "Other"],
+        "class_confidences": {"PET": 0.93, "Metal": 0.91, "Other": 0.86},
         "notes": "",
     }
     jsonschema.validate(instance=base, schema=schema)
 
-    cv_record = dict(base, review_status="community_verified", verification_votes=3)
+    cv_record = dict(base, review_status="community_verified", scene_type="single_item", material_class="PET", present_classes=["PET"], class_confidences={"PET": 0.95})
     jsonschema.validate(instance=cv_record, schema=schema)
 
     # Unlabeled must be rejected for auto_approved and community_verified
@@ -101,6 +132,11 @@ def test_schema_accepts_autonomous_statuses_and_fields() -> None:
         bad = dict(base, material_class="Unlabeled", review_status=bad_status)
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(instance=bad, schema=schema)
+
+    # Invalid class inside present_classes or class_confidences must fail
+    bad_present = dict(base, present_classes=["PET", "InvalidClass"])
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(instance=bad_present, schema=schema)
 
 
 # ---------------------------------------------------------------------------
@@ -168,53 +204,123 @@ def test_auto_ingest_rejects_duplicate_dhash(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Auto-approval threshold routing & strict source separation
+# 4. Empty-waste quarantine & multi-label scene auto-approval / borderline routing
 # ---------------------------------------------------------------------------
-def test_auto_ingest_auto_approval_and_borderline_routing(tmp_path: Path) -> None:
+def test_auto_ingest_quarantines_empty_waste_scene(tmp_path: Path) -> None:
     pending_dir = tmp_path / "pending_review"
     approved_dir = tmp_path / "approved"
 
-    scene_row = web_app.save_pending_scene(
-        raw_bytes=_make_sharp_scene_bytes(seed=7),
-        location="Francistown",
+    row = web_app.save_pending_scene(
+        raw_bytes=_make_sharp_scene_bytes(seed=15),
+        location="Gaborone",
         cc_by_4_consent=True,
         pending_dir=pending_dir,
     )
 
-    # DryRunDetector outputs 0.88 (PET) and 0.76 (Other).
-    # With auto_approve_conf=0.85:
-    #   - Clean scene -> approved/raw_images/
-    #   - 0.88 PET crop -> approved/images/ with review_status='auto_approved'
-    #   - 0.76 Other crop -> remains in pending_review/images/ for Community Verify
     summary = auto_ingest.ingest_pending_directory(
         pending_dir=pending_dir,
         approved_dir=approved_dir,
+        detector=_EmptyDetector(),
+        min_sharpness=35.0,
+        dry_run=False,
+    )
+
+    assert row["file_name"] in summary["rejected_no_waste"]
+    assert summary["auto_approved_count"] == 0
+    assert summary["promoted_raw_count"] == 0
+    assert not (approved_dir / "images" / row["file_name"]).exists()
+    # Remains quarantined in pending_review/
+    pending_df = web_app.load_metadata_df(pending_dir / "metadata.csv")
+    assert len(pending_df) == 1
+    assert pending_df.loc[0, "material_class"] == "Unlabeled"
+
+
+def test_auto_ingest_multilabel_tagging_and_auto_approval_routing(tmp_path: Path) -> None:
+    # A) High-confidence multi-class scene -> full scene auto_approved WITHOUT cropping
+    pending_a = tmp_path / "pending_a"
+    approved_a = tmp_path / "approved_a"
+    scene_multi = web_app.save_pending_scene(
+        raw_bytes=_make_sharp_scene_bytes(seed=7),
+        location="Francistown",
+        cc_by_4_consent=True,
+        pending_dir=pending_a,
+    )
+
+    res_a = auto_ingest.ingest_pending_directory(
+        pending_dir=pending_a,
+        approved_dir=approved_a,
+        detector=_HighConfMultiLabelDetector(),
+        min_sharpness=35.0,
+        auto_approve_conf=0.85,
+        dry_run=False,
+    )
+    assert res_a["auto_approved_count"] == 1
+    assert res_a["borderline_count"] == 0
+    assert (approved_a / "images" / scene_multi["file_name"]).exists()
+    # Full scene promoted (original 640x480 preserved, NOT cropped)
+    with Image.open(approved_a / "images" / scene_multi["file_name"]) as promoted_img:
+        assert promoted_img.size == (640, 480)
+
+    adf = web_app.load_metadata_df(approved_a / "metadata.csv")
+    assert len(adf) == 1
+    assert adf.loc[0, "review_status"] == "auto_approved"
+    assert adf.loc[0, "scene_type"] == "clustered_bin"
+    assert adf.loc[0, "material_class"] == "Multi_Class"
+    assert adf.loc[0, "source"] == "community_upload"
+    assert json.loads(adf.loc[0, "present_classes"]) == ["PET", "Metal"]
+    assert json.loads(adf.loc[0, "class_confidences"]) == {"PET": 0.93, "Metal": 0.91}
+
+    # B) High-confidence single-class scene -> material_class set to that single class
+    pending_b = tmp_path / "pending_b"
+    approved_b = tmp_path / "approved_b"
+    web_app.save_pending_scene(
+        raw_bytes=_make_sharp_scene_bytes(seed=8),
+        location="Gaborone",
+        cc_by_4_consent=True,
+        pending_dir=pending_b,
+    )
+    res_b = auto_ingest.ingest_pending_directory(
+        pending_dir=pending_b,
+        approved_dir=approved_b,
+        detector=_HighConfSingleClassDetector(),
+        min_sharpness=35.0,
+        auto_approve_conf=0.85,
+        dry_run=False,
+    )
+    assert res_b["auto_approved_count"] == 1
+    bdf = web_app.load_metadata_df(approved_b / "metadata.csv")
+    assert bdf.loc[0, "material_class"] == "Glass"
+    assert json.loads(bdf.loc[0, "present_classes"]) == ["Glass"]
+    assert bdf.loc[0, "scene_type"] == "clustered_bin"
+
+    # C) Borderline multi-label scene (DryRunDetector: PET=0.88, Other=0.76 < 0.85) ->
+    #    stays in staging with AI-suggested present_classes for Community Verify
+    pending_c = tmp_path / "pending_c"
+    approved_c = tmp_path / "approved_c"
+    scene_border = web_app.save_pending_scene(
+        raw_bytes=_make_sharp_scene_bytes(seed=9),
+        location="Maun",
+        cc_by_4_consent=True,
+        pending_dir=pending_c,
+    )
+    res_c = auto_ingest.ingest_pending_directory(
+        pending_dir=pending_c,
+        approved_dir=approved_c,
         detector=auto_crop_label.build_detector("dry_run"),
         min_sharpness=35.0,
         auto_approve_conf=0.85,
         dry_run=False,
     )
+    assert res_c["auto_approved_count"] == 0
+    assert res_c["borderline_count"] == 1
+    assert (pending_c / "raw_scenes" / scene_border["file_name"]).exists()
 
-    assert summary["promoted_raw_count"] == 1
-    assert summary["auto_approved_count"] == 1
-    assert summary["borderline_count"] == 1
-
-    assert (approved_dir / "raw_images" / scene_row["file_name"]).exists()
-
-    approved_df = web_app.load_metadata_df(approved_dir / "metadata.csv")
-    assert len(approved_df) == 1
-    assert approved_df.loc[0, "review_status"] == "auto_approved"
-    assert approved_df.loc[0, "material_class"] == "PET"
-    assert approved_df.loc[0, "source"] == "community_upload"  # strict separation preserved
-    assert len(approved_df.loc[0, "image_dhash"]) == 16
-    assert (approved_dir / "images" / approved_df.loc[0, "file_name"]).exists()
-
-    pending_df = web_app.load_metadata_df(pending_dir / "metadata.csv")
-    assert len(pending_df) == 1
-    assert pending_df.loc[0, "review_status"] == "pending_review"
-    assert pending_df.loc[0, "material_class"] == "Other"
-    assert pending_df.loc[0, "source"] == "community_upload"
-    assert (pending_dir / "images" / pending_df.loc[0, "file_name"]).exists()
+    cdf = web_app.load_metadata_df(pending_c / "metadata.csv")
+    assert len(cdf) == 1
+    assert cdf.loc[0, "review_status"] == "pending_review"
+    assert cdf.loc[0, "material_class"] == "Multi_Class"
+    assert json.loads(cdf.loc[0, "present_classes"]) == ["PET", "Other"]
+    assert json.loads(cdf.loc[0, "class_confidences"]) == {"PET": 0.88, "Other": 0.76}
 
     # Remote ingest gracefully skips when secrets are missing
     remote_res = auto_ingest.run_remote_ingest(
@@ -227,9 +333,9 @@ def test_auto_ingest_auto_approval_and_borderline_routing(tmp_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-# 5. Community Verify: 3-vote automatic promotion & 2-flag spam hiding
+# 5. Community Verify: 3-vote checklist promotion, category explosion & 2-flag spam
 # ---------------------------------------------------------------------------
-def test_community_verify_three_vote_promotion_and_suggest(tmp_path: Path) -> None:
+def test_community_verify_three_vote_checklist_promotion_and_stats_explosion(tmp_path: Path) -> None:
     pending_dir = tmp_path / "pending_review"
     approved_dir = tmp_path / "approved"
 
@@ -241,31 +347,35 @@ def test_community_verify_three_vote_promotion_and_suggest(tmp_path: Path) -> No
     )
     image_id = scene_row["image_id"]
 
-    # Confirming an Unlabeled item is blocked until a V1 class is suggested
-    blocked = web_app.cast_community_vote(
+    # Empty checklist is blocked
+    empty_vote = web_app.cast_community_vote(
         image_id=image_id,
-        action="confirm",
+        action="confirm_checklist",
+        selected_classes=[],
         pending_dir=pending_dir,
         approved_dir=approved_dir,
     )
-    assert blocked["ok"] is False
+    assert empty_vote["ok"] is False
 
-    # Visitor 1 suggests Metal -> sets class='Metal' and verification_votes=1
+    # Visitor 1 ticks PET + Metal + Paper_Cardboard -> saved as vote 1/3
     v1 = web_app.cast_community_vote(
         image_id=image_id,
-        action="suggest",
-        suggested_class="Metal",
+        action="confirm_checklist",
+        selected_classes=["Metal", "PET", "Paper_Cardboard"],
         pending_dir=pending_dir,
         approved_dir=approved_dir,
     )
     assert v1["ok"] is True
     assert v1["promoted"] is False
     assert v1["verification_votes"] == 1
+    assert v1["material_class"] == "Multi_Class"
+    assert v1["present_classes"] == ["PET", "Metal", "Paper_Cardboard"]
 
-    # Visitor 2 confirms -> verification_votes=2 (still pending)
+    # Visitor 2 confirms the exact same checklist -> vote 2/3
     v2 = web_app.cast_community_vote(
         image_id=image_id,
-        action="confirm",
+        action="confirm_checklist",
+        selected_classes=["PET", "Metal", "Paper_Cardboard"],
         pending_dir=pending_dir,
         approved_dir=approved_dir,
     )
@@ -273,10 +383,11 @@ def test_community_verify_three_vote_promotion_and_suggest(tmp_path: Path) -> No
     assert v2["promoted"] is False
     assert v2["verification_votes"] == 2
 
-    # Visitor 3 confirms -> verification_votes=3 -> auto-promoted as community_verified!
+    # Visitor 3 confirms the same checklist -> vote 3/3 -> auto-promoted as community_verified!
     v3 = web_app.cast_community_vote(
         image_id=image_id,
-        action="confirm",
+        action="confirm_checklist",
+        selected_classes=["Paper_Cardboard", "PET", "Metal"],  # order-insensitive
         pending_dir=pending_dir,
         approved_dir=approved_dir,
     )
@@ -288,12 +399,21 @@ def test_community_verify_three_vote_promotion_and_suggest(tmp_path: Path) -> No
     approved_df = web_app.load_metadata_df(approved_dir / "metadata.csv")
     assert len(approved_df) == 1
     assert approved_df.loc[0, "review_status"] == "community_verified"
-    assert approved_df.loc[0, "material_class"] == "Metal"
-    assert approved_df.loc[0, "verification_votes"] == "3"
+    assert approved_df.loc[0, "material_class"] == "Multi_Class"
+    assert json.loads(approved_df.loc[0, "present_classes"]) == ["PET", "Metal", "Paper_Cardboard"]
     assert (approved_dir / "images" / scene_row["file_name"]).exists()
+    assert web_app.load_metadata_df(pending_dir / "metadata.csv").empty
 
-    pending_df = web_app.load_metadata_df(pending_dir / "metadata.csv")
-    assert pending_df.empty
+    # Verify Dataset Stats category counter explodes multi-label present_classes + single-item rows
+    extra_single = pd.DataFrame(
+        [{"material_class": "PET", "present_classes": "", "source": "bin_in_situ"}]
+    )
+    combined = pd.concat([approved_df, extra_single], ignore_index=True)
+    counts = web_app.compute_category_counts(combined)
+    assert counts["PET"] == 2
+    assert counts["Metal"] == 1
+    assert counts["Paper_Cardboard"] == 1
+    assert counts["Glass"] == 0
 
 
 def test_community_verify_two_spam_flags_hides_item(tmp_path: Path) -> None:
