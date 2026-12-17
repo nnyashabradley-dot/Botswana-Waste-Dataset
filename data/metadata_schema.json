@@ -103,11 +103,13 @@
       "type": "string",
       "enum": [
         "pending_review",
+        "auto_approved",
+        "community_verified",
         "approved",
         "rejected"
       ],
       "default": "pending_review",
-      "description": "Moderation state. Public uploads must enter 'pending_review' before promotion to the production dataset."
+      "description": "Moderation state. Public uploads enter 'pending_review' before promotion via 'auto_approved', 'community_verified', or manual 'approved'."
     },
     "exif_stripped": {
       "type": "boolean",
@@ -157,6 +159,33 @@
       "minimum": 0,
       "maximum": 1,
       "description": "Optional AI detector confidence score between 0.0 and 1.0."
+    },
+    "image_dhash": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional 64-bit perceptual difference hash (hex) used for duplicate detection."
+    },
+    "verification_votes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "default": 0,
+      "description": "Optional count of confirming community verification votes."
+    },
+    "spam_flags": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "default": 0,
+      "description": "Optional count of community spam/invalid flags."
     },
     "notes": {
       "type": [
@@ -220,7 +249,11 @@
       "if": {
         "properties": {
           "review_status": {
-            "const": "approved"
+            "enum": [
+              "auto_approved",
+              "community_verified",
+              "approved"
+            ]
           }
         },
         "required": [

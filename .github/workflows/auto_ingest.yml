@@ -1,0 +1,71 @@
+name: Autonomous Waste Dataset Ingest
+
+on:
+  schedule:
+    # Daily at 00:00 UTC (02:00 CAT / Gaborone)
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run quality gates in dry-run mode without publishing"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      min_sharpness:
+        description: "Minimum Laplacian variance sharpness score"
+        required: false
+        default: "35.0"
+        type: string
+      auto_approve_conf:
+        description: "Minimum AI confidence for auto_approved status"
+        required: false
+        default: "0.85"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  auto-ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install lightweight ingestion dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install opencv-python-headless pillow pandas python-dotenv huggingface_hub
+
+      - name: Run autonomous ingestion pipeline
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
+          HF_STAGING_REPO: ${{ secrets.HF_STAGING_REPO }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_DATASET_REPO" ] || [ -z "$HF_STAGING_REPO" ]; then
+            echo "Notice: One or more required repository secrets (HF_TOKEN, HF_DATASET_REPO, HF_STAGING_REPO) are not configured yet. Exiting cleanly."
+            exit 0
+          fi
+
+          DRY_RUN_FLAG=""
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            DRY_RUN_FLAG="--dry-run"
+          fi
+
+          MIN_SHARPNESS="${{ github.event.inputs.min_sharpness || '35.0' }}"
+          AUTO_APPROVE_CONF="${{ github.event.inputs.auto_approve_conf || '0.85' }}"
+
+          python pipeline/auto_ingest.py \
+            --min-sharpness "$MIN_SHARPNESS" \
+            --auto-approve-conf "$AUTO_APPROVE_CONF" \
+            $DRY_RUN_FLAG

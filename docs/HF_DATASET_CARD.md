@@ -76,13 +76,16 @@ Every dataset record carries a mandatory `source` field enforcing strict provena
 | `location` | `string | null` | Yes | Coarse location or deployment site label (e.g., 'Gaborone - Main Mall'). Never store precise GPS coordinates. |
 | `timestamp` | `string` | Yes | Capture or submission timestamp in ISO 8601 UTC format (e.g., '2026-12-16T11:30:00Z'). |
 | `cc_by_4_consent` | `boolean` | Yes | Explicit confirmation that the image may be published under the Creative Commons Attribution 4.0 International (CC BY 4.0) license. |
-| `review_status` | `string` | No | Moderation state. Public uploads must enter 'pending_review' before promotion to the production dataset. |
+| `review_status` | `string` | No | Moderation state. Public uploads enter 'pending_review' before promotion via 'auto_approved', 'community_verified', or manual 'approved'. |
 | `exif_stripped` | `boolean` | No | Confirms EXIF/GPS metadata has been stripped prior to storage. |
 | `max_dimension_px` | `integer` | No | Longest edge of the saved image in pixels (capped at 1280px). |
 | `parent_image_id` | `string | null` | No | Optional image_id of the raw multi-item scene this cropped item was extracted from. |
 | `item_name` | `string | null` | No | Optional specific item name suggested by AI or reviewer (e.g., 'chips_packet', 'plastic_water_bottle'). |
 | `bbox` | `array | null` | No | Optional bounding box [x1, y1, x2, y2] in pixel coordinates within the parent scene image. |
 | `ai_confidence` | `number | null` | No | Optional AI detector confidence score between 0.0 and 1.0. |
+| `image_dhash` | `string | null` | No | Optional 64-bit perceptual difference hash (hex) used for duplicate detection. |
+| `verification_votes` | `integer | null` | No | Optional count of confirming community verification votes. |
+| `spam_flags` | `integer | null` | No | Optional count of community spam/invalid flags. |
 | `notes` | `string | null` | No | Optional free-text notes from the annotator or reviewer (e.g., local brand/packaging type, occlusion, contamination). |
 
 ## 5. Range-Based Mass Estimation Policy
