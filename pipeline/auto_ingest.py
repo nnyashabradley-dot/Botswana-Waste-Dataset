@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -33,6 +34,10 @@ from dotenv import load_dotenv
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from PIL import Image, ImageOps
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from pipeline.auto_crop_label import (
     BaseDetector,
     IMAGE_EXTENSIONS,
@@ -43,7 +48,6 @@ from pipeline.auto_crop_label import (
     save_clean_crop,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PENDING_DIR = REPO_ROOT / "pending_review"
 DEFAULT_APPROVED_DIR = REPO_ROOT / "approved"
 DEFAULT_HF_DATASET_REPO = "Nyasha7ngorima/Botswana-Waste-Dataset"

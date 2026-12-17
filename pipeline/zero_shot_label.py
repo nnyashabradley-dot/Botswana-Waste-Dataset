@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,10 @@ from typing import Any
 
 import pandas as pd
 from PIL import Image, ImageOps
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from pipeline.auto_crop_label import (
     BaseDetector,
@@ -36,7 +41,6 @@ from pipeline.auto_crop_label import (
     save_metadata_df,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAW_DIR = REPO_ROOT / "data" / "raw"
 DEFAULT_PENDING_DIR = REPO_ROOT / "pending_review"
 DEFAULT_CANDIDATES_CSV = DEFAULT_RAW_DIR / "auto_labeled_candidates.csv"
